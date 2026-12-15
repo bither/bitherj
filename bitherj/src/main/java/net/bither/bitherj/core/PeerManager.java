@@ -19,7 +19,7 @@ package net.bither.bitherj.core;
 import net.bither.bitherj.AbstractApp;
 import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.db.AbstractDb;
-import net.bither.bitherj.exception.ProtocolException;
+import net.bither.bitherj.exception.VerificationException;
 import net.bither.bitherj.net.NioClientManager;
 import net.bither.bitherj.utils.DnsDiscovery;
 import net.bither.bitherj.utils.Sha256Hash;
@@ -29,6 +29,7 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -81,8 +82,55 @@ public class PeerManager {
     private final HashMap<Sha256Hash, HashSet<Peer>> txRelays;
     private final HashMap<Sha256Hash, Tx> publishedTx;
 
-    private boolean synchronizing;
+    private volatile boolean synchronizing;
     private Peer downloadingPeer;
+    // A caught-up wallet can have a verified sync target without an active download.
+    private volatile Peer syncTarget;
+    private volatile Peer refreshingStandby;
+    private volatile MainnetHeaders cachedHeaders;
+    private boolean resumeLoaded;
+    private String savedRecord;
+
+    MainnetHeaders cachedHeaders() {
+        return cachedHeaders;
+    }
+
+    // Called on the manager executor before opening sockets, never on the UI thread.
+    private void restoreHeaders() {
+        if (resumeLoaded) return;
+        resumeLoaded = true;
+        try {
+            String record = AbstractApp.bitherjSetting.getMainnetResumeRecord();
+            if (record == null || record.length() != 200) return;
+            MainnetHeaders restored = MainnetHeaders.restore(Utils.hexStringToByteArray(record), AbstractDb.blockProvider);
+            if (restored != null && cachedHeaders == null) {
+                cachedHeaders = restored;
+                savedRecord = record;
+            }
+        } catch (RuntimeException e) {
+            log.warn("Ignoring unusable mainnet resume record", e);
+        }
+    }
+
+    private void rememberHeaders(Peer peer) {
+        MainnetHeaders proof = peer.verifiedHeaders();
+        if (cachedHeaders == null || proof.compareWork(cachedHeaders) > 0) cachedHeaders = proof;
+        try {
+            byte[] bytes = proof.resumeRecord(BlockChain.getInstance().getLastBlock());
+            if (bytes == null) return;
+            if (!AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+                AbstractApp.bitherjSetting.setDownloadSpvFinish(true);
+                AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(true);
+            }
+            String record = Utils.bytesToHexString(bytes);
+            if (!record.equals(savedRecord)) {
+                AbstractApp.bitherjSetting.setMainnetResumeRecord(record);
+                savedRecord = record;
+            }
+        } catch (RuntimeException e) {
+            log.warn("Could not save mainnet resume record", e);
+        }
+    }
 
     private Timer syncTimeOutTimer;
     private HashMap<Sha256Hash, Timer> publishTxTimeoutTimers;
@@ -139,6 +187,8 @@ public class PeerManager {
 
     public void start() {
         if (!running.getAndSet(true)) {
+            syncTarget = null;
+            refreshingStandby = null;
             log.info("peer manager start");
             bloomFilter = null;
             if (this.connectFailure >= MAX_CONNECT_FAILURE_COUNT) {
@@ -203,6 +253,7 @@ public class PeerManager {
         executor.submit(new Runnable() {
             @Override
             public void run() {
+                restoreHeaders();
                 Iterator<Peer> iterator = connectedPeers.iterator();
                 while (iterator.hasNext()) {
                     if (iterator.next().state == Peer.State.Disconnected) {
@@ -225,6 +276,9 @@ public class PeerManager {
                 }
                 sendPeerCountChangeNotification();
                 if (connectedPeers.size() == 0) {
+                    if (!AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+                        AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+                    }
                     stop();
                 }
             }
@@ -328,8 +382,14 @@ public class PeerManager {
     }
 
     public void peerConnected(final Peer peer) {
+        peerHeadersVerified(peer, null);
+    }
+
+    void peerHeadersVerified(final Peer peer, final MainnetHeaders refreshed) {
         if (running.get()) {
-            if (peer.getVersionLastBlockHeight() + 10 < getLastBlockHeight()) {
+            if (refreshed == null && peer.getVersionLastBlockHeight() + 10 < getLastBlockHeight()
+                    && AbstractApp.bitherjSetting.getDownloadSpvFinish()
+                    && AbstractDb.blockProvider.getMainChainBlock(peer.verifiedHeaders().tip().getBlockHash()) != null) {
                 log.warn("Peer height low abandon : " + peer.getPeerAddress().getHostAddress());
                 executor.submit(new Runnable() {
                     @Override
@@ -342,87 +402,33 @@ public class PeerManager {
             if (!connected.getAndSet(true)) {
                 sendConnectedChangeBroadcast();
             }
-            log.info("Peer {} connected", peer.getPeerAddress().getHostAddress());
-            connectFailure = 0;
-            bloomFilter = null;
+            if (refreshed == null) {
+                log.info("Peer {} connected", peer.getPeerAddress().getHostAddress());
+                connectFailure = 0;
+                bloomFilter = null;
+            }
             executor.submit(new Runnable() {
                 @Override
                 public void run() {
-                    peer.connectSucceed();
-                    if (isOnlyBroadcasting()) {
-                        for (Tx tx : publishedTx.values()) {
-                            if (tx.getSource() > 0 && tx.getSource() <= MaxPeerCount) {
-                                peer.sendInvMessageWithTxHash(new Sha256Hash(tx.getTxHash()));
-                            }
-                        }
+                    if (peer.state != Peer.State.Connected) return;
+                    if (refreshed == null) {
+                        peer.connectSucceed();
+                    } else if (!peer.finishHeaderCheck(refreshed)) {
                         return;
                     }
-                    if (!doneSyncFromSPV() && getLastBlockHeight() >= peer.getVersionLastBlockHeight()) {
-                        AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
+                    if (peer == refreshingStandby && peer.needsHeaderRefresh) {
+                        refreshStandby(bestVerifiedPeer());
+                        checkPendingRestore();
+                        return;
                     }
-                    if (connected.get() && ((downloadingPeer != null && downloadingPeer
-                            .getVersionLastBlockHeight() >= peer.getVersionLastBlockHeight()) ||
-                            getLastBlockHeight() >= peer.getVersionLastBlockHeight())) {
-                        if (downloadingPeer != null && getLastBlockHeight() < downloadingPeer
-                                .getVersionLastBlockHeight()) {
-                            return; // don't load bloom filter yet if we're syncing
-                        }
-                        peer.sendFilterLoadMessage(bloomFilterForPeer(peer));
-                        for (Tx tx : publishedTx.values()) {
-                            if (tx.getSource() > 0 && tx.getSource() <= MaxPeerCount) {
-                                peer.sendInvMessageWithTxHash(new Sha256Hash(tx.getTxHash()));
+                    syncWithVerifiedPeer(peer, refreshed != null);
+                    if (peer == refreshingStandby || downloadingPeer != null) refreshingStandby = null;
+                    if (refreshed != null) {
+                        for (Sha256Hash hash : peer.deferredBlockHashes()) {
+                            if (AbstractDb.blockProvider.getMainChainBlock(hash.getBytes()) != null) {
+                                peer.resolveDeferredBlock(hash);
                             }
                         }
-                        peer.sendMemPoolMessage();
-                        return; // we're already connected to a download peer
-                    }
-                    Peer dp = peer;
-                    for (Peer p : connectedPeers) {
-                        if ((p.pingTime < dp.pingTime && p.getVersionLastBlockHeight() >= dp
-                                .getVersionLastBlockHeight()) || p.getVersionLastBlockHeight() >
-                                dp.getVersionLastBlockHeight()) {
-                            dp = p;
-                        }
-                    }
-                    if (downloadingPeer != null) {
-                        downloadingPeer.disconnect();
-                    }
-                    downloadingPeer = dp;
-                    connected.set(true);
-
-                    // every time a new wallet address is added, the bloom filter has to be
-                    // rebuilt, and each address is only used for
-                    // one transaction, so here we generate some spare addresses to avoid
-                    // rebuilding the filter each time a wallet
-                    // transaction is encountered during the blockchain download (generates twice
-                    // the external gap limit for both
-                    // address chains)
-
-                    bloomFilter = null; // make sure the bloom filter is updated with any newly
-                    // generated addresses
-                    dp.sendFilterLoadMessage(bloomFilterForPeer(dp));
-
-                    if (getLastBlockHeight() < dp.getVersionLastBlockHeight()) {
-
-                        lastRelayTime = System.currentTimeMillis();
-                        synchronizing = true;
-
-                        scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT);
-                        if (doneSyncFromSPV()) {
-                            dp.sendGetBlocksMessage(BlockChain.getInstance().getBlockLocatorArray
-                                    (), null);
-                        } else {
-                            dp.sendGetHeadersMessage(BlockChain.getInstance()
-                                    .getBlockLocatorArray(), null);
-                        }
-                        downloadingPeer.setSynchronising(true);
-                        syncStartHeight = getLastBlockHeight();
-                        sendSyncProgress();
-                    } else { // we're already synced
-                        downloadingPeer.setSynchronising(false);
-                        syncStopped();
-                        dp.sendGetAddrMessage();
-                        AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
                     }
                 }
             });
@@ -433,6 +439,123 @@ public class PeerManager {
                     peer.disconnect();
                 }
             });
+        }
+    }
+
+    // A restored wallet must verify its own tip before reporting SPV completion.
+    // Let other handshakes finish first, then release the initialization screen for retry.
+    private void checkPendingRestore() {
+        if (!isRunning() || syncTarget != null || connectedPeers.isEmpty()
+                || AbstractApp.bitherjSetting.getDownloadSpvFinish()) return;
+        for (Peer candidate : connectedPeers) {
+            if (candidate.state == Peer.State.Connecting || (candidate.state == Peer.State.Connected
+                    && (candidate.checkingHeaders() || !candidate.needsHeaderRefresh))) return;
+        }
+        stop();
+        AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+    }
+
+    // Runs on the manager executor after a proof changes or a download peer disconnects.
+    private void syncWithVerifiedPeer(Peer peer, boolean refreshed) {
+        if (isOnlyBroadcasting()) {
+            syncTarget = bestVerifiedPeer();
+            for (Tx tx : publishedTx.values()) {
+                if (tx.getSource() > 0 && tx.getSource() <= MaxPeerCount) {
+                    peer.sendInvMessageWithTxHash(new Sha256Hash(tx.getTxHash()));
+                }
+            }
+            return;
+        }
+        Peer dp = bestVerifiedPeer();
+        BlockChain chain = BlockChain.getInstance();
+        Block localTip = chain.getLastBlock();
+        boolean rolledBack = false;
+        while (dp != null && localTip != null) {
+            int start = dp.verifiedHeaders().syncStartHeight(localTip, AbstractDb.blockProvider);
+            if (start < 0 || (start > dp.getVersionLastBlockHeight()
+                    && !AbstractApp.bitherjSetting.getDownloadSpvFinish())) {
+                dp.needsHeaderRefresh = true;
+                dp = bestVerifiedPeer();
+                continue;
+            }
+            if (start < localTip.getBlockNo()) {
+                syncTarget = null;
+                if (!chain.rollbackBlock(start)) return;
+                rolledBack = true;
+            }
+            break;
+        }
+        if (dp != null) rememberHeaders(dp);
+        syncTarget = dp;
+        if (downloadingPeer != null && (downloadingPeer.needsHeaderRefresh
+                || (dp != null && dp != downloadingPeer && getLastBlockHeight() >= dp.getVersionLastBlockHeight()))) {
+            downloadingPeer.setSynchronising(false);
+            downloadingPeer = null;
+            if (dp == null || getLastBlockHeight() >= dp.getVersionLastBlockHeight()) {
+                syncStopped();
+            }
+        }
+        if (dp == null) {
+            checkPendingRestore();
+            return;
+        }
+        // Another peer may have filled the gap while the download peer rechecked its headers.
+        if (refreshed && peer == dp && downloadingPeer == dp && dp.getSynchronising()
+                && getLastBlockHeight() >= dp.getVersionLastBlockHeight()) {
+            finishDownloadIfCaughtUp();
+            return;
+        }
+        if (!doneSyncFromSPV() && getLastBlockHeight() >= dp.getVersionLastBlockHeight()) {
+            AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
+        }
+        if ((!rolledBack && downloadingPeer == dp && dp.getSynchronising() && (!refreshed || peer != dp))
+                || getLastBlockHeight() >= dp.getVersionLastBlockHeight()) {
+            if (downloadingPeer != null && getLastBlockHeight() < downloadingPeer
+                    .getVersionLastBlockHeight()) {
+                return; // don't load bloom filter yet if we're syncing
+            }
+            peer.sendFilterLoadMessage(bloomFilterForPeer(peer));
+            for (Tx tx : publishedTx.values()) {
+                if (tx.getSource() > 0 && tx.getSource() <= MaxPeerCount) {
+                    peer.sendInvMessageWithTxHash(new Sha256Hash(tx.getTxHash()));
+                }
+            }
+            peer.sendMemPoolMessage();
+            return; // we're already connected to a download peer
+        }
+        if (downloadingPeer != null && downloadingPeer != dp) {
+            downloadingPeer.disconnect();
+        }
+        downloadingPeer = dp;
+        connected.set(true);
+
+        // every time a new wallet address is added, the bloom filter has to be
+        // rebuilt, and each address is only used for
+        // one transaction, so here we generate some spare addresses to avoid
+        // rebuilding the filter each time a wallet
+        // transaction is encountered during the blockchain download (generates twice
+        // the external gap limit for both
+        // address chains)
+
+        bloomFilter = null; // make sure the bloom filter is updated with any newly
+        // generated addresses
+        dp.sendFilterLoadMessage(bloomFilterForPeer(dp));
+
+        if (getLastBlockHeight() < dp.getVersionLastBlockHeight()) {
+
+            lastRelayTime = System.currentTimeMillis();
+            synchronizing = true;
+
+            scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT);
+            dp.setSynchronising(true);
+            requestChainFrom(dp);
+            syncStartHeight = getLastBlockHeight();
+            sendSyncProgress();
+        } else { // we're already synced
+            downloadingPeer.setSynchronising(false);
+            syncStopped();
+            dp.sendGetAddrMessage();
+            AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
         }
     }
 
@@ -456,6 +579,13 @@ public class PeerManager {
         sendSyncProgress();
     }
 
+    // Keep sending blocked across failed handoffs until a standby returns a fresh proof.
+    private void refreshStandby(Peer alternate) {
+        refreshingStandby = alternate;
+        if (alternate != null) alternate.requestHeaderCheck();
+        syncTarget = alternate;
+    }
+
     public void peerDisconnected(final Peer peer, final Peer.DisconnectReason reason) {
         executor.submit(new Runnable() {
             @Override
@@ -475,6 +605,10 @@ public class PeerManager {
                 }
                 int previousConnectedCount = connectedPeers.size();
                 connectedPeers.remove(peer);
+                boolean wasDownloading = downloadingPeer == peer;
+                boolean retryRefresh = refreshingStandby == peer;
+                boolean reselect = syncTarget == peer || wasDownloading || retryRefresh;
+                if (reselect) syncTarget = null;
                 log.info("Peer disconnected {} , remaining {} peers , reason: " + reason, peer
                         .getPeerAddress().getHostAddress(), connectedPeers.size());
                 if (previousConnectedCount > 0 && connectedPeers.size() == 0) {
@@ -488,7 +622,7 @@ public class PeerManager {
                     txRelays.get(txHash).remove(peer);
                 }
 
-                if (downloadingPeer != null && downloadingPeer.equals(peer)) {
+                if (wasDownloading) {
                     connected.set(false);
                     downloadingPeer.setSynchronising(false);
                     downloadingPeer = null;
@@ -498,8 +632,23 @@ public class PeerManager {
                     }
                 }
 
+                if (reselect && isRunning()) {
+                    Peer alternate = bestVerifiedPeer();
+                    if (alternate != null) connected.set(true);
+                    if (retryRefresh || (wasDownloading && alternate != null
+                            && peer.getVersionLastBlockHeight() > getLastBlockHeight()
+                            && alternate.getVersionLastBlockHeight() < peer.getVersionLastBlockHeight())) {
+                        refreshStandby(alternate);
+                    } else if (alternate != null) {
+                        syncWithVerifiedPeer(alternate, false);
+                    }
+                }
+                checkPendingRestore();
                 if (!connected.get() && connectFailure == MaxConnectFailure) {
-                    //TODO notify sync fail
+                    if (connectedPeers.isEmpty() && !AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+                        AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+                        stop();
+                    }
                     log.info("connect failed {} times, we give up", connectFailure);
                 } else if (connectFailure < MaxConnectFailure) {
                     reconnect();
@@ -523,6 +672,10 @@ public class PeerManager {
     }
 
     public void relayedTransaction(final Peer fromPeer, final Tx tx, final boolean isConfirmed) {
+        relayedTransaction(fromPeer, tx, isConfirmed, null);
+    }
+
+    void relayedTransaction(final Peer fromPeer, final Tx tx, final boolean isConfirmed, final Block filteredBlock) {
         if (!isRunning()) {
             return;
         }
@@ -532,6 +685,12 @@ public class PeerManager {
         executor.submit(new Runnable() {
             @Override
             public void run() {
+                if (filteredBlock != null) {
+                    Block parent = BlockChain.getInstance().getBlock(filteredBlock.getBlockPrev());
+                    if (parent == null && AbstractDb.blockProvider.getMainChainBlock(filteredBlock.getBlockHash()) == null) return;
+                    if (!verifyRelayedBlocks(Collections.singletonList(filteredBlock), fromPeer)) return;
+                    if (parent != null) filteredBlock.verifyDifficultyFromPreviousBlock(parent);
+                }
                 boolean isRel = AddressManager.getInstance().registerTx(tx, Tx.TxNotificationType
                         .txReceive, isConfirmed);
                 if (isRel) {
@@ -575,6 +734,126 @@ public class PeerManager {
         });
     }
 
+    private void requestChainFrom(Peer peer) {
+        List<byte[]> locators = BlockChain.getInstance().getBlockLocatorArray();
+        if (doneSyncFromSPV()) {
+            peer.sendGetBlocksMessage(locators, null);
+        } else {
+            peer.sendGetHeadersMessage(locators, null);
+        }
+    }
+
+    private void requestMoreFilteredBlocks(Peer peer, Block lastReceived) {
+        if (doneSyncFromSPV() && (downloadingPeer == null || downloadingPeer == peer)) {
+            peer.sendGetBlocksMessage(Arrays.asList(lastReceived.getBlockHash(),
+                    BlockChain.getInstance().getBlockLocatorArray().get(0)), null);
+        }
+    }
+
+    private void finishFilteredBlock(Peer fromPeer, Block block) {
+        Sha256Hash hash = new Sha256Hash(block.getBlockHash());
+        fromPeer.finishedBlockRequest(hash);
+        for (Peer peer : connectedPeers) {
+            if (peer != fromPeer) peer.resolveDeferredBlock(hash);
+        }
+    }
+
+    private void reconsiderSyncTarget(Peer peer) {
+        Peer target = syncTarget;
+        if (peer != target && (target == null || target.state != Peer.State.Connected
+                || peer.compareChainWork(target) > 0)) {
+            syncWithVerifiedPeer(peer, false);
+        }
+    }
+
+    private void finishDownloadIfCaughtUp() {
+        Peer peer = downloadingPeer;
+        if (peer == null || !peer.getSynchronising() || peer.state != Peer.State.Connected
+                || peer.checkingHeaders() || peer.needsHeaderRefresh) return;
+        Block local = BlockChain.getInstance().getLastBlock();
+        Block target = peer.verifiedHeaders().tip();
+        if (local == null || local.getBlockNo() < target.getBlockNo()) return;
+        if (!Arrays.equals(local.getBlockHash(), target.getBlockHash())
+                && AbstractDb.blockProvider.getMainChainBlock(target.getBlockHash()) == null) return;
+        peer.setSynchronising(false);
+        syncStopped();
+        peer.sendGetAddrMessage();
+        if (!doneSyncFromSPV()) {
+            AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
+        }
+    }
+
+    private Peer bestVerifiedPeer() {
+        Peer best = null;
+        for (Peer candidate : connectedPeers) {
+            if (candidate.state != Peer.State.Connected || candidate.needsHeaderRefresh
+                    || (candidate != downloadingPeer && candidate.checkingHeaders())) continue;
+            int work = best == null ? 1 : candidate.compareChainWork(best);
+            if (work > 0 || (work == 0 && (candidate == downloadingPeer
+                    || (best != downloadingPeer && candidate.pingTime < best.pingTime)))) {
+                best = candidate;
+            }
+        }
+        return best;
+    }
+
+    // A connected peer can legitimately switch tips. Verify its new proof before changing wallet history.
+    private boolean verifyRelayedBlocks(List<Block> blocks, Peer peer) {
+        if (peer.state != Peer.State.Connected || peer.checkingHeaders()) return false;
+        if (peer.needsHeaderRefresh) {
+            blocks.get(0).verifyHeader();
+            peer.requestHeaderCheck();
+            return false;
+        }
+        Peer best = bestVerifiedPeer();
+        if (best == null) return false;
+        BlockChain chain = BlockChain.getInstance();
+        Block localTip = chain.getLastBlock();
+        Block parent = localTip;
+        int height = parent == null ? 0 : parent.getBlockNo();
+        for (Block block : blocks) {
+            if (parent == null || !Arrays.equals(block.getBlockPrev(), parent.getBlockHash())) {
+                parent = chain.getBlock(block.getBlockPrev());
+                if (parent != null) {
+                    height = parent.getBlockNo();
+                } else {
+                    // The oldest retained main-chain block can be replayed after its parent was pruned.
+                    Block stored = AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash());
+                    if (stored == null) {
+                        if (localTip != null && localTip.getBlockNo() >= MainnetHeaders.CHECKPOINT_HEIGHT) {
+                            block.verifyHeader();
+                            peer.requestHeaderCheck();
+                        } else {
+                            requestChainFrom(peer);
+                        }
+                        return false;
+                    }
+                    height = stored.getBlockNo() - 1;
+                }
+            }
+            MainnetHeaders proof = peer.verifiedHeaders();
+            if (!proof.matches(block.getBlockPrev(), height) || !proof.matches(block.getBlockHash(), height + 1)) {
+                block.verifyHeader();
+                peer.requestHeaderCheck();
+                return false;
+            }
+            MainnetHeaders bestProof = best.verifiedHeaders();
+            if (best != peer && (!bestProof.matches(block.getBlockPrev(), height)
+                    || !bestProof.matches(block.getBlockHash(), height + 1))) {
+                if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
+                return false;
+            }
+            if (localTip != null && height + 1 >= MainnetHeaders.CHECKPOINT_HEIGHT && height < localTip.getBlockNo()
+                    && AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash()) == null) {
+                if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
+                return false;
+            }
+            parent = block;
+            height++;
+        }
+        return true;
+    }
+
     public void relayedBlockHeadersForMainChain(final Peer fromPeer, final List<Block> blocks) {
         if (!isRunning()) {
             return;
@@ -603,13 +882,31 @@ public class PeerManager {
 //                    }
 //                }
                 try {
+                    if (!verifyRelayedBlocks(blocks, fromPeer)) return;
+                    if (doneSyncFromSPV()) {
+                        // A late header response can update the proof. Only filtered blocks advance the wallet.
+                        long previousHeight = fromPeer.getVersionLastBlockHeight();
+                        for (Block block : blocks) fromPeer.recordAcceptedHeader(block);
+                        if (fromPeer.getVersionLastBlockHeight() > previousHeight) {
+                            syncWithVerifiedPeer(fromPeer, false);
+                        }
+                        return;
+                    }
                     int relayedCount = BlockChain.getInstance().relayedBlockHeadersForMainChain
                             (blocks);
                     if (relayedCount == blocks.size()) {
+                        for (Block block : blocks) fromPeer.recordAcceptedHeader(block);
+                        rememberHeaders(fromPeer);
+                        reconsiderSyncTarget(fromPeer);
+                        if (getLastBlockHeight() < fromPeer.getVersionLastBlockHeight()) {
+                            fromPeer.sendGetHeadersMessage(Arrays.asList(blocks.get(blocks.size() - 1).getBlockHash(),
+                                    blocks.get(0).getBlockHash()), null);
+                        }
                         log.info("Peer {} relay {} block headers OK, last block No.{}, " +
                                 "" + "total block: {}", fromPeer.getPeerAddress().getHostAddress
                                 (), relayedCount, BlockChain.getInstance().getLastBlock()
                                 .getBlockNo(), BlockChain.getInstance().getBlockCount());
+                        finishDownloadIfCaughtUp();
                     } else {
                         abandonPeer(fromPeer);
                         log.info("Peer {} relay {}/{} block headers. drop this peer",
@@ -622,15 +919,6 @@ public class PeerManager {
                             fromPeer.getPeerAddress().getHostAddress());
                 }
                 sendSyncProgress();
-                if (getLastBlockHeight() == fromPeer.getVersionLastBlockHeight()) {
-                    downloadingPeer.setSynchronising(false);
-                    syncStopped();
-                    fromPeer.sendGetAddrMessage(); // request a list of other bitcoin peers
-                    if (!doneSyncFromSPV()) {
-                        log.info("Done sync from spv");
-                        AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
-                    }
-                }
                 if (oldLastBlock != null && BlockChain.getInstance().getLastBlock() != null &&
                         oldLastBlock.getBlockNo() != BlockChain.getInstance().getLastBlock()
                                 .getBlockNo()) {
@@ -641,6 +929,10 @@ public class PeerManager {
     }
 
     public void relayedBlock(final Peer fromPeer, final Block block) {
+        relayedBlock(fromPeer, block, false);
+    }
+
+    void relayedBlock(final Peer fromPeer, final Block block, final boolean requestMore) {
         if (!isRunning()) {
             return;
         }
@@ -674,32 +966,34 @@ public class PeerManager {
             public void run() {
                 Block oldLastBlock = BlockChain.getInstance().lastBlock;
                 try {
+                    if (!verifyRelayedBlocks(Collections.singletonList(block), fromPeer)) {
+                        fromPeer.deferBlockRequest(block);
+                        return;
+                    }
                     if (BlockChain.getInstance().relayedBlock(block)) {
+                        fromPeer.recordAcceptedHeader(block);
+                        rememberHeaders(fromPeer);
+                        reconsiderSyncTarget(fromPeer);
                         if (block.getTxHashes() != null) {
                             setBlockHeightForTxs(block.getBlockNo(), block.getTxHashes());
                         }
+                        finishFilteredBlock(fromPeer, block);
+                        if (requestMore) requestMoreFilteredBlocks(fromPeer, block);
+                        finishDownloadIfCaughtUp();
                     } else {
                         abandonPeer(fromPeer);
                         log.warn("Peer {} relay block {} failed, drop this peer",
                                 fromPeer.getPeerAddress().getHostAddress(),
                                 Utils.hashToString(block.getBlockHash()));
                     }
-                } catch (ProtocolException e) {
+                } catch (VerificationException e) {
                     abandonPeer(fromPeer);
                     log.warn("Peer {} relay block {} error, drop this peer",
                             fromPeer.getPeerAddress().getHostAddress(),
                             Utils.hashToString(block.getBlockHash()));
                 }
                 sendSyncProgress();
-                if (block.getBlockNo() == fromPeer.getVersionLastBlockHeight() && block
-                        .getBlockNo() == getLastBlockHeight()) {
-                    downloadingPeer.setSynchronising(false);
-                    syncStopped();
-                    fromPeer.sendGetAddrMessage(); // request a list of other bitcoin peers
-                    if (!doneSyncFromSPV()) {
-                        AbstractApp.notificationService.sendBroadcastSyncSPVFinished(true);
-                    }
-                }
+
 
                 if (block == BlockChain.getInstance().lastBlock && BlockChain.getInstance()
                         .singleBlocks.get(block.getBlockHash()) != null) {
@@ -723,6 +1017,10 @@ public class PeerManager {
     }
 
     public void relayedBlocks(final Peer fromPeer, final List<Block> blocks) {
+        relayedBlocks(fromPeer, blocks, false);
+    }
+
+    void relayedBlocks(final Peer fromPeer, final List<Block> blocks, final boolean requestMore) {
         if (!isRunning()) {
             return;
         }
@@ -745,19 +1043,25 @@ public class PeerManager {
                 // smooth out variance
 
                 try {
+                    if (!verifyRelayedBlocks(blockList, fromPeer)) {
+                        for (Block block : blockList) fromPeer.deferBlockRequest(block);
+                        return;
+                    }
                     int relayedCnt = BlockChain.getInstance().relayedBlocks(blockList);
                     if (relayedCnt > 0) {
+                        for (Block block : blockList) {
+                            fromPeer.recordAcceptedHeader(block);
+                            finishFilteredBlock(fromPeer, block);
+                        }
+                        rememberHeaders(fromPeer);
+                        reconsiderSyncTarget(fromPeer);
+                        if (requestMore) requestMoreFilteredBlocks(fromPeer, blockList.get(blockList.size() - 1));
                         log.info("Peer {} relay {} block OK, last block No.{}, total block: {}",
                                 fromPeer.getPeerAddress().getHostAddress(), relayedCnt,
                                 BlockChain.getInstance().getLastBlock().getBlockNo(),
                                 BlockChain.getInstance().getBlockCount());
                         sendSyncProgress();
-                        if (BlockChain.getInstance().getLastBlock().getBlockNo() >= fromPeer
-                                .getVersionLastBlockHeight()) {
-                            fromPeer.setSynchronising(false);
-                            syncStopped();
-                            fromPeer.sendGetAddrMessage(); // request a list of other bitcoin peers
-                        }
+                        finishDownloadIfCaughtUp();
 
                         if (BlockChain.getInstance().singleBlocks.get(BlockChain.getInstance()
                                 .getLastBlock().getBlockHash()) != null) {
@@ -958,6 +1262,18 @@ public class PeerManager {
         return downloadingPeer;
     }
 
+    public long getVerifiedSyncHeight() {
+        Peer target = syncTarget;
+        if (!isRunning() || refreshingStandby != null || target == null || target.state != Peer.State.Connected
+                || target.checkingHeaders() || target.needsHeaderRefresh) return -1;
+        return target.getVersionLastBlockHeight();
+    }
+
+    public boolean isWaitingForBlocks() {
+        Peer target = syncTarget;
+        return synchronizing || (target != null && target.hasPendingBlockRequests());
+    }
+
     public int waitingTaskCount() {
         if (executor == null || executor.getQueue() == null) {
             return 0;
@@ -1042,6 +1358,11 @@ public class PeerManager {
 
     private void syncTimeout() {
         long now = System.currentTimeMillis();
+        if (downloadingPeer != null && downloadingPeer.checkingHeaders()) {
+            // The header request has its own socket timeout.
+            scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT);
+            return;
+        }
         if (now - lastRelayTime < BitherjSettings.PROTOCOL_TIMEOUT) { // the download peer
             // relayed something in time, so restart timer
             scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT - (now - lastRelayTime));

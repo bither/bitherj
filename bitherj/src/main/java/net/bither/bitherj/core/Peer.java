@@ -54,12 +54,14 @@ import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Random;
 
 public class Peer extends PeerSocketHandler {
@@ -88,16 +90,22 @@ public class Peer extends PeerSocketHandler {
         Normal, NoneProtocol, Timeout
     }
 
-    public State state;
+    public volatile State state;
+
+    private MainnetHeaders verifiedHeaders;
+    private MainnetHeaders probeBase;
+    private List<byte[]> probeLocators;
+    private boolean retriedEmptyProbe;
+    private volatile MainnetHeaders pendingHeaders;
+    private volatile boolean headersSubmitted;
+    volatile boolean needsHeaderRefresh;
 
     protected InetAddress peerAddress;
     protected int peerTimestamp;
     protected int peerPort;
     protected long peerServices;
     protected int peerConnectedCnt;
-    protected long versionLastBlockHeight;
-    // This may be wrong. Do not rely on it.
-    private int incrementalBlockHeight;
+    protected volatile long versionLastBlockHeight;
     protected int version;
     protected long nonce;
     protected String userAgent;
@@ -109,7 +117,9 @@ public class Peer extends PeerSocketHandler {
 
     private boolean sentVerAck, gotVerAck;
 
-    private final HashSet<Sha256Hash> currentTxHashes, knownTxHashes, requestedBlockHashes;
+    private final HashSet<Sha256Hash> currentTxHashes, knownTxHashes;
+    private enum BlockRequest { Pending, DeferredWithoutMatches, DeferredWithMatches }
+    private final HashMap<Sha256Hash, BlockRequest> requestedBlocks = new HashMap<Sha256Hash, BlockRequest>();
     private final LinkedHashSet<Sha256Hash> currentBlockHashes;
     private final HashMap<Sha256Hash, HashSet<Tx>> needToRequestDependencyDict;
     private final ArrayList<Sha256Hash> invBlockHashes;
@@ -118,7 +128,7 @@ public class Peer extends PeerSocketHandler {
     private boolean bloomFilterSent;
 
     private int unrelatedTxRelayCount;
-    private boolean synchronising;
+    private volatile boolean synchronising;
     private int syncStartBlockNo;
     private long syncStartPeerBlockNo;
     private int synchronisingBlockCount;
@@ -140,10 +150,8 @@ public class Peer extends PeerSocketHandler {
         currentTxHashes = new HashSet<Sha256Hash>();
         currentBlockHashes = new LinkedHashSet<Sha256Hash>();
         knownTxHashes = new HashSet<Sha256Hash>();
-        requestedBlockHashes = new HashSet<Sha256Hash>();
         needToRequestDependencyDict = new HashMap<Sha256Hash, HashSet<Tx>>();
         invBlockHashes = new ArrayList<Sha256Hash>();
-        incrementalBlockHeight = 0;
         unrelatedTxRelayCount = 0;
         nonce = new Random().nextLong();
         peerTimestamp = (int) (new Date().getTime() / 1000 - 24 * 60 * 60 * (3 + new Random()
@@ -160,6 +168,13 @@ public class Peer extends PeerSocketHandler {
             return;
         } else {
             log.info("peer[{}:{}] call connect", this.peerAddress.getHostAddress(), this.peerPort);
+            sentVerAck = gotVerAck = false;
+            verifiedHeaders = null;
+            probeBase = null;
+            probeLocators = null;
+            pendingHeaders = null;
+            headersSubmitted = false;
+            versionLastBlockHeight = 0;
             state = State.Connecting;
             if (!NioClientManager.instance().isRunning()) {
                 if (NioClientManager.instance().startAndWait() != Service.State.RUNNING) {
@@ -191,7 +206,17 @@ public class Peer extends PeerSocketHandler {
 
     @Override
     protected void processMessage(Message m) throws Exception {
-        if (m == null) {
+        if (m == null || state == State.Disconnected) {
+            return;
+        }
+        if (m instanceof HeadersMessage && pendingHeaders != null) {
+            if (!headersSubmitted) {
+                acceptMainnetHeaders(((HeadersMessage) m).getBlockHeaders());
+            }
+            return;
+        }
+        if (state == State.Connecting && !(m instanceof VersionMessage) &&
+                !(m instanceof VersionAck) && !(m instanceof PingMessage)) {
             return;
         }
         if (currentFilteredBlock != null && !(m instanceof Tx)) {
@@ -229,10 +254,7 @@ public class Peer extends PeerSocketHandler {
                 throw new ProtocolException("got more than one version ack");
             }
             gotVerAck = true;
-            setTimeoutEnabled(false);
-            state = State.Connected;
-            PeerManager.instance().peerConnected(this);
-            ping();
+            requestHeaderCheck();
         } else if (m instanceof PingMessage) {
             if (((PingMessage) m).hasNonce()) {
                 sendMessage(new PongMessage(((PingMessage) m).getNonce()));
@@ -261,6 +283,10 @@ public class Peer extends PeerSocketHandler {
             if (item.type == InventoryItem.Type.Transaction && item.hash != null && item.hash
                     .length > 0) {
                 checkDependencyWithNotFoundMsg(new Sha256Hash(item.hash));
+            } else if ((item.type == InventoryItem.Type.Block || item.type == InventoryItem.Type.FilteredBlock
+                    || item.type == InventoryItem.Type.WitnessFilteredBlock) && finishedBlockRequest(new Sha256Hash(item.hash))) {
+                currentBlockHashes.remove(new Sha256Hash(item.hash));
+                if (currentBlockHashes.isEmpty() && !invBlockHashes.isEmpty()) sendGetBlocksDataNextPiece();
             }
         }
     }
@@ -428,8 +454,7 @@ public class Peer extends PeerSocketHandler {
 
         sendGetBlocksDataNextPiece(txHashSha256Hashs);
 
-        if ((PeerManager.instance().getDownloadingPeer() == null || getDownloadData()) &&
-                blockHashSha256Hashs.size() == 1) {
+        if (blockHashSha256Hashs.size() == 1 && canRequestBlocks()) {
             ping();
         }
 
@@ -442,17 +467,24 @@ public class Peer extends PeerSocketHandler {
         sendGetBlocksDataNextPiece(new ArrayList<Sha256Hash>());
     }
 
+    boolean canRequestBlocks() {
+        Peer downloadingPeer = PeerManager.instance().getDownloadingPeer();
+        return downloadingPeer == null || equals(downloadingPeer);
+    }
+
     private void sendGetBlocksDataNextPiece(List<Sha256Hash> withTxHashes) {
+        if (!canRequestBlocks()) {
+            // A promoted peer receives a fresh block inventory from the wallet's current tip.
+            invBlockHashes.clear();
+            if (!withTxHashes.isEmpty()) {
+                sendGetDataMessageWithTxHashesAndBlockHashes(withTxHashes, null);
+            }
+            return;
+        }
         List<Sha256Hash> blockHashesPiece = new ArrayList<Sha256Hash>(invBlockHashes.subList(0,
                 Math.min(invBlockHashes.size(), GET_BLOCK_DATA_PIECE_SIZE)));
         invBlockHashes.removeAll(blockHashesPiece);
-
-        if (PeerManager.instance().getDownloadingPeer() == null || getDownloadData()) {
-            sendGetDataMessageWithTxHashesAndBlockHashes(withTxHashes, blockHashesPiece);
-        } else if (withTxHashes.size() > 0) {
-            sendGetDataMessageWithTxHashesAndBlockHashes(withTxHashes, new
-                    ArrayList<Sha256Hash>());
-        }
+        sendGetDataMessageWithTxHashesAndBlockHashes(withTxHashes, blockHashesPiece);
 
         if (blockHashesPiece.size() > 0) {
             //remember blockHashes in case we need to refetch them with an updated bloom filter
@@ -472,8 +504,6 @@ public class Peer extends PeerSocketHandler {
     private void increaseBlockNo(int blockCount) {
         if (this.synchronising) {
             synchronisingBlockCount += blockCount;
-        } else {
-            incrementalBlockHeight += blockCount;
         }
     }
 
@@ -492,10 +522,6 @@ public class Peer extends PeerSocketHandler {
                 Utils.hashToString(block.getBlockHash()), block.getTxHashes().size());
 
         currentBlockHashes.remove(new Sha256Hash(block.getBlockHash()));
-        requestedBlockHashes.remove(new Sha256Hash(block.getBlockHash()));
-        if (requestedBlockHashes.contains(new Sha256Hash(block.getBlockHash()))) {
-            return;
-        }
         ArrayList<Sha256Hash> txHashes = new ArrayList<Sha256Hash>();
         for (byte[] txHash : block.getTxHashes()) {
             txHashes.add(new Sha256Hash(txHash));
@@ -511,22 +537,9 @@ public class Peer extends PeerSocketHandler {
             currentTxHashes.clear();
             currentTxHashes.addAll(txHashes);
         } else {
-            if (this.synchronising && this.syncBlockHashes.contains(new Sha256Hash(block.getBlockHash()))) {
-                this.syncBlockHashes.remove(new Sha256Hash(block.getBlockHash()));
-                this.syncBlocks.add(block);
-
-                if (this.syncBlockHashes.size() == 0 && this.syncBlocks.size() > 0) {
-                    PeerManager.instance().relayedBlocks(this, this.syncBlocks);
-                    this.syncBlocks.clear();
-                } else if (this.syncBlocks.size() >= RELAY_BLOCK_COUNT_WHEN_SYNC) {
-                    PeerManager.instance().relayedBlocks(this, this.syncBlocks);
-                    this.syncBlocks.clear();
-                }
-            } else {
-                PeerManager.instance().relayedBlock(this, block);
-            }
+            relayFilteredBlock(block);
         }
-        if (currentBlockHashes.size() == 0) {
+        if (currentBlockHashes.isEmpty() && !invBlockHashes.isEmpty()) {
             boolean waitingLoged = false;
             while (PeerManager.instance().waitingTaskCount() >
                     MAX_PEER_MANAGER_WAITING_TASK_COUNT) {
@@ -543,18 +556,26 @@ public class Peer extends PeerSocketHandler {
                 }
             }
 
-            if (invBlockHashes.size() > 0) {
-                sendGetBlocksDataNextPiece();
-            } else {
-                sendGetBlocksMessage(Arrays.asList(new byte[][]{block.getBlockHash(), BlockChain
-                        .getInstance().getBlockLocatorArray().get(0)}), null);
+            sendGetBlocksDataNextPiece();
+        }
+    }
+
+    private void relayFilteredBlock(Block block) {
+        boolean requestMore = currentBlockHashes.isEmpty() && invBlockHashes.isEmpty();
+        if (synchronising && syncBlockHashes.remove(new Sha256Hash(block.getBlockHash()))) {
+            syncBlocks.add(block);
+            if (syncBlockHashes.isEmpty() || syncBlocks.size() >= RELAY_BLOCK_COUNT_WHEN_SYNC) {
+                PeerManager.instance().relayedBlocks(this, syncBlocks, requestMore);
+                syncBlocks.clear();
             }
+        } else {
+            PeerManager.instance().relayedBlock(this, block, requestMore);
         }
     }
 
     private void processTransaction(Tx tx) throws VerificationException {
-        if (currentFilteredBlock != null) { // we're collecting tx messages for a merkleblock
-            PeerManager.instance().relayedTransaction(this, tx, true);
+        if (currentFilteredBlock != null && currentTxHashes.contains(new Sha256Hash(tx.getTxHash()))) {
+            PeerManager.instance().relayedTransaction(this, tx, true, currentFilteredBlock);
             // we can't we byte array hash or BigInteger as the key.
             // byte array can't be compared
             // BigInteger can't be cast back to byte array
@@ -571,20 +592,7 @@ public class Peer extends PeerSocketHandler {
                 Block block = currentFilteredBlock;
                 currentFilteredBlock = null;
                 currentTxHashes.clear();
-                if (this.synchronising && this.syncBlockHashes.contains(new Sha256Hash(block.getBlockHash()))) {
-                    this.syncBlockHashes.remove(new Sha256Hash(block.getBlockHash()));
-                    this.syncBlocks.add(block);
-
-                    if (this.syncBlockHashes.size() == 0 && this.syncBlocks.size() > 0) {
-                        PeerManager.instance().relayedBlocks(this, this.syncBlocks);
-                        this.syncBlocks.clear();
-                    } else if (this.syncBlocks.size() >= RELAY_BLOCK_COUNT_WHEN_SYNC) {
-                        PeerManager.instance().relayedBlocks(this, this.syncBlocks);
-                        this.syncBlocks.clear();
-                    }
-                } else {
-                    PeerManager.instance().relayedBlock(this, block);
-                }
+                relayFilteredBlock(block);
             }
         } else {
             log.info("peer[{}:{}] receive tx {}", this.peerAddress.getHostAddress(),
@@ -731,8 +739,6 @@ public class Peer extends PeerSocketHandler {
 
         try {
             int lastBlockTime = 0;
-            byte[] firstHash = m.getBlockHeaders().get(0).getBlockHash();
-            byte[] lastHash = m.getBlockHeaders().get(m.getBlockHeaders().size() - 1).getBlockHash();
 //            ArrayList<Block> blocksToRelay = new ArrayList<Block>();
 //            for (int i = 0; i < m.getBlockHeaders().size(); i++) {
 //                blocksToRelay.add(m.getBlockHeaders().get(i));
@@ -767,40 +773,144 @@ public class Peer extends PeerSocketHandler {
 //                    60 * 60) {
 //                sendGetBlocksMessage(Arrays.asList(new byte[][]{lastHash, firstHash}), null);
 //            } else {
-            sendGetHeadersMessage(Arrays.asList(new byte[][]{lastHash, firstHash}), null);
 //            }
         } catch (VerificationException e) {
             log.warn("Block header verification failed", e);
         }
     }
 
+    private void requestMainnetHeadersAfter(byte[] locator) {
+        setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
+        List<byte[]> locators = Arrays.equals(locator, MainnetHeaders.CHECKPOINT_PARENT)
+                ? Collections.singletonList(locator) : Arrays.asList(locator, MainnetHeaders.CHECKPOINT_PARENT);
+        sendMessage(new GetHeadersMessage(locators, Sha256Hash.ZERO_HASH.getBytes()));
+    }
+
+    synchronized void requestHeaderCheck() {
+        if (pendingHeaders != null || state == State.Disconnected) return;
+        headersSubmitted = false;
+        probeBase = PeerManager.instance().cachedHeaders();
+        probeLocators = probeBase == null ? null : probeBase.locators();
+        retriedEmptyProbe = false;
+        pendingHeaders = new MainnetHeaders();
+        setTimeoutEnabled(true);
+        if (probeBase == null) {
+            requestMainnetHeadersAfter(MainnetHeaders.CHECKPOINT_PARENT);
+        } else {
+            setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
+            sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
+        }
+    }
+
+    boolean checkingHeaders() {
+        return pendingHeaders != null;
+    }
+
+    private void acceptMainnetHeaders(List<Block> headers) {
+        MainnetHeaders candidate = pendingHeaders;
+        boolean refresh = state == State.Connected;
+        if (headers.isEmpty() && probeBase != null && probeLocators.size() > 1 && !retriedEmptyProbe) {
+            retriedEmptyProbe = true;
+            probeLocators = probeBase.retryLocators(refresh ? versionLastBlockHeight : versionMessage.bestHeight);
+            setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
+            sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
+            return;
+        }
+        if (probeBase != null && !headers.isEmpty()) {
+            MainnetHeaders prefix = probeBase.prefix(headers.get(0).getBlockPrev(), probeLocators);
+            if (prefix == null && refresh) return; // late wallet response
+            probeBase = null;
+            probeLocators = null;
+            if (prefix != null) pendingHeaders = candidate = prefix;
+        }
+        if (candidate.tip() != null && !headers.isEmpty()
+                && Arrays.equals(headers.get(0).getBlockPrev(), MainnetHeaders.CHECKPOINT_PARENT)) {
+            // The peer used our fallback locator after a reorg between header batches.
+            candidate = new MainnetHeaders();
+            pendingHeaders = candidate;
+        }
+        // An earlier wallet getheaders response may still be in flight on this connection.
+        if (refresh && !headers.isEmpty() && !candidate.followsTip(headers.get(0))) return;
+        if (refresh && headers.isEmpty() && candidate.tip() == null && !retriedEmptyProbe) return;
+        for (Block header : headers) {
+            candidate.append(header);
+        }
+        Block tip = candidate.tip();
+        if (tip == null || (!refresh && headers.isEmpty() && tip.getBlockNo() < versionMessage.bestHeight)) {
+            disconnect();
+        } else if (headers.size() == HeadersMessage.MAX_HEADERS || (!refresh && tip.getBlockNo() < versionMessage.bestHeight)) {
+            requestMainnetHeadersAfter(tip.getBlockHash());
+        } else {
+            headersSubmitted = true;
+            setTimeoutEnabled(false);
+            if (refresh) {
+                PeerManager.instance().peerHeadersVerified(this, candidate);
+            } else {
+                finishHeaderCheck(candidate);
+                state = State.Connected;
+                PeerManager.instance().peerConnected(this);
+                ping();
+            }
+        }
+    }
+
+    synchronized boolean finishHeaderCheck(MainnetHeaders candidate) {
+        if (candidate != pendingHeaders) return false;
+        needsHeaderRefresh = verifiedHeaders != null && candidate.compareWork(verifiedHeaders) <= 0
+                && !Arrays.equals(candidate.tip().getBlockHash(), verifiedHeaders.tip().getBlockHash());
+        if (!needsHeaderRefresh) {
+            verifiedHeaders = candidate;
+            versionLastBlockHeight = candidate.tip().getBlockNo();
+        }
+        pendingHeaders = null;
+        if (!synchronising && !requestedBlocks.isEmpty()) setTimeoutEnabled(true);
+        return true;
+    }
+
+    MainnetHeaders verifiedHeaders() {
+        return verifiedHeaders;
+    }
+
+    void recordAcceptedHeader(Block block) {
+        if (verifiedHeaders.followsTip(block)) {
+            verifiedHeaders.append(block);
+            versionLastBlockHeight = block.getBlockNo();
+        }
+    }
+
+    int compareChainWork(Peer other) {
+        return verifiedHeaders.compareWork(other.verifiedHeaders);
+    }
+
     private void processVersionMessage(VersionMessage version) {
+        if (sentVerAck || state != State.Connecting) {
+            disconnect();
+            return;
+        }
         this.versionMessage = version;
         this.version = version.clientVersion;
         log.debug("Peer " + getPeerAddress().getHostAddress() + " got version : " + version.toString());
         if (this.version < BitherjSettings.MIN_PROTO_VERSION) {
-            close();
+            disconnect();
             return;
         }
         if (!version.canRelayTx()) {
             log.info("Peer " + getPeerAddress().getHostAddress() + " can not relay tx, give up.");
-            close();
+            disconnect();
             return;
         }
         peerServices = version.localServices;
         peerTimestamp = (int) version.time;
         userAgent = version.subVer;
 
-        versionLastBlockHeight = version.bestHeight;
-
-        if ((peerServices & VersionMessage.NODE_BITCOIN_CASH) == VersionMessage.NODE_BITCOIN_CASH) {
+        if ((peerServices & (VersionMessage.NODE_BITCOIN_CASH | VersionMessage.NODE_BLAKE2B)) != 0) {
             log.info("{}: Peer follows an incompatible block chain.", this);
-            // Shut down the channel gracefully.
-            close();
+            disconnect();
             return;
         }
 
         sendMessage(new VersionAck());
+        sentVerAck = true;
     }
 
     public boolean getDownloadData() {
@@ -837,7 +947,6 @@ public class Peer extends PeerSocketHandler {
     private void sendVersionMessage() {
         sendMessage(new VersionMessage((int) PeerManager.instance().getLastBlockHeight(), false));
         log.info("Send version message to peer {}", getPeerAddress().getHostAddress());
-        sentVerAck = true;
     }
 
     private void processAlert(AlertMessage m) {
@@ -921,8 +1030,8 @@ public class Peer extends PeerSocketHandler {
         sendGetDataMessageWithTxHashesAndBlockHashes(null, new ArrayList<Sha256Hash>(currentBlockHashes));
     }
 
-    public void sendGetHeadersMessage(List<byte[]> locators, byte[] hashStop) {
-        if (state != State.Connected) {
+    public synchronized void sendGetHeadersMessage(List<byte[]> locators, byte[] hashStop) {
+        if (state != State.Connected || checkingHeaders()) {
             return;
         }
         GetHeadersMessage m = new GetHeadersMessage(locators, hashStop == null ? Sha256Hash
@@ -940,7 +1049,7 @@ public class Peer extends PeerSocketHandler {
     }
 
     public void sendGetBlocksMessage(List<byte[]> locators, byte[] hashStop) {
-        if (state != State.Connected) {
+        if (state != State.Connected || checkingHeaders()) {
             return;
         }
         GetBlocksMessage m = new GetBlocksMessage(locators, hashStop == null ? Sha256Hash
@@ -967,7 +1076,7 @@ public class Peer extends PeerSocketHandler {
             for (Sha256Hash hash : blockHashes) {
                 m.addFilteredBlock(hash.getBytes());
             }
-            requestedBlockHashes.addAll(blockHashes);
+            trackBlockRequests(blockHashes);
         }
         if (txHashes != null) {
             for (Sha256Hash hash : txHashes) {
@@ -994,6 +1103,54 @@ public class Peer extends PeerSocketHandler {
     }
 
 
+    // Bulk sync has a manager timeout. Between syncs, hold sending until the wallet has
+    // processed the requested filtered blocks, including their matched transactions.
+    private synchronized void trackBlockRequests(List<Sha256Hash> hashes) {
+        if (hashes.isEmpty()) return;
+        if (!synchronising && !checkingHeaders() && requestedBlocks.isEmpty()) setTimeoutEnabled(true);
+        for (Sha256Hash hash : hashes) requestedBlocks.put(hash, BlockRequest.Pending);
+    }
+
+    synchronized boolean finishedBlockRequest(Sha256Hash hash) {
+        if (requestedBlocks.remove(hash) == null) return false;
+        if (!synchronising && !checkingHeaders()) setTimeoutEnabled(!requestedBlocks.isEmpty());
+        return true;
+    }
+
+    synchronized void deferBlockRequest(Block block) {
+        Sha256Hash hash = new Sha256Hash(block.getBlockHash());
+        if (requestedBlocks.containsKey(hash)) {
+            requestedBlocks.put(hash, block.getTxHashes() != null && block.getTxHashes().isEmpty()
+                    ? BlockRequest.DeferredWithoutMatches : BlockRequest.DeferredWithMatches);
+        }
+    }
+
+    void resolveDeferredBlock(Sha256Hash hash) {
+        synchronized (this) {
+            BlockRequest request = requestedBlocks.get(hash);
+            if (request == null || request == BlockRequest.Pending || checkingHeaders() || state != State.Connected) return;
+            if (request == BlockRequest.DeferredWithoutMatches) {
+                finishedBlockRequest(hash);
+                return;
+            }
+            if (needsHeaderRefresh) return;
+        }
+        // The other peer's filter may have matched different transactions.
+        sendGetDataMessageWithTxHashesAndBlockHashes(null, Collections.singletonList(hash));
+    }
+
+    synchronized List<Sha256Hash> deferredBlockHashes() {
+        List<Sha256Hash> hashes = new ArrayList<Sha256Hash>();
+        for (Map.Entry<Sha256Hash, BlockRequest> entry : requestedBlocks.entrySet()) {
+            if (entry.getValue() != BlockRequest.Pending) hashes.add(entry.getKey());
+        }
+        return hashes;
+    }
+
+    synchronized boolean hasPendingBlockRequests() {
+        return !requestedBlocks.isEmpty();
+    }
+
     public void connectFail() {
         AbstractDb.peerProvider.removePeer(getPeerAddress());
     }
@@ -1012,7 +1169,11 @@ public class Peer extends PeerSocketHandler {
 
     @Override
     public void connectionClosed() {
-        state = State.Disconnected;
+        synchronized (this) {
+            state = State.Disconnected;
+            requestedBlocks.clear();
+            setTimeoutEnabled(false);
+        }
         PeerManager.instance().peerDisconnected(this, DisconnectReason.Normal);
     }
 
@@ -1100,9 +1261,8 @@ public class Peer extends PeerSocketHandler {
         return versionLastBlockHeight;
     }
 
-    // This may be wrong. Do not rely on it.
     public long getDisplayLastBlockHeight() {
-        return versionLastBlockHeight + incrementalBlockHeight;
+        return state == State.Connected ? versionLastBlockHeight : 0;
     }
 
     public int getClientVersion() {
@@ -1117,20 +1277,18 @@ public class Peer extends PeerSocketHandler {
         return this.synchronising;
     }
 
-    public void setSynchronising(boolean synchronising) {
-        if (synchronising && !this.synchronising) {
+    public synchronized void setSynchronising(boolean synchronising) {
+        if (this.synchronising == synchronising) return;
+        if (synchronising) {
             syncStartBlockNo = BlockChain.getInstance().getLastBlock().getBlockNo();
             syncStartPeerBlockNo = this.getDisplayLastBlockHeight();
-            synchronisingBlockCount = 0;
             syncBlocks = new ArrayList<Block>();
             syncBlockHashes = new ArrayList<Sha256Hash>();
-
-            this.synchronising = synchronising;
-        } else if (!synchronising && this.synchronising) {
-            incrementalBlockHeight = BlockChain.getInstance().getLastBlock().getBlockNo() - (int) this.getVersionLastBlockHeight();
-            synchronisingBlockCount = 0;
-
-            this.synchronising = synchronising;
+        }
+        synchronisingBlockCount = 0;
+        this.synchronising = synchronising;
+        if (state == State.Connected && !checkingHeaders() && !requestedBlocks.isEmpty()) {
+            setTimeoutEnabled(!synchronising);
         }
     }
 }

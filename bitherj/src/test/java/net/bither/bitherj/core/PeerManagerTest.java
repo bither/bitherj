@@ -16,9 +16,101 @@
 
 package net.bither.bitherj.core;
 
+import net.bither.bitherj.message.GetDataMessage;
+import net.bither.bitherj.message.InventoryMessage;
+import net.bither.bitherj.message.Message;
+import net.bither.bitherj.message.NotFoundMessage;
+import net.bither.bitherj.message.VersionMessage;
+import net.bither.bitherj.utils.InventoryItem;
+import net.bither.bitherj.utils.Sha256Hash;
 import org.junit.Test;
 
+import java.net.InetAddress;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.List;
+
+import static org.junit.Assert.*;
+
 public class PeerManagerTest {
+
+    @Test
+    public void requestBlocksInOrderAfterStandbyPromotion() throws Exception {
+        class TestPeer extends Peer {
+            boolean promoted;
+            final List<InventoryItem> requested = new ArrayList<InventoryItem>();
+
+            TestPeer(InetAddress address) { super(address); }
+
+            @Override
+            boolean canRequestBlocks() { return promoted; }
+
+            @Override
+            public void sendMessage(Message message) {
+                if (message instanceof GetDataMessage) requested.addAll(((GetDataMessage) message).getItems());
+            }
+        }
+        TestPeer peer = new TestPeer(InetAddress.getByName("127.0.0.1"));
+        peer.state = Peer.State.Connecting;
+        peer.processMessage(new VersionMessage(2, true));
+        peer.state = Peer.State.Connected;
+        peer.sendFilterLoadMessage(new BloomFilter(1, 0.01, 0));
+
+        byte[] first = Sha256Hash.create(new byte[]{1}).getBytes();
+        byte[] second = Sha256Hash.create(new byte[]{2}).getBytes();
+        InventoryItem tx = new InventoryItem(InventoryItem.Type.Transaction, new byte[32]);
+        InventoryMessage standbyInventory = new InventoryMessage();
+        standbyInventory.addItem(new InventoryItem(InventoryItem.Type.Block, second));
+        standbyInventory.addItem(tx);
+        peer.processMessage(standbyInventory);
+        assertEquals(Collections.singletonList(tx), peer.requested);
+
+        peer.promoted = true;
+        InventoryMessage inventory = new InventoryMessage();
+        inventory.addItem(new InventoryItem(InventoryItem.Type.Block, first));
+        inventory.addItem(new InventoryItem(InventoryItem.Type.Block, second));
+        peer.processMessage(inventory);
+        InventoryItem firstRequest = new InventoryItem(InventoryItem.Type.FilteredBlock, first);
+        InventoryItem secondRequest = new InventoryItem(InventoryItem.Type.FilteredBlock, second);
+        assertEquals(Arrays.asList(tx, firstRequest), peer.requested);
+        peer.processMessage(new NotFoundMessage(Collections.singletonList(firstRequest)));
+        assertEquals(Arrays.asList(tx, firstRequest, secondRequest), peer.requested);
+        peer.processMessage(new NotFoundMessage(Collections.singletonList(secondRequest)));
+        assertFalse(peer.hasPendingBlockRequests());
+    }
+
+    @Test
+    public void settleOnlyProcessedFilteredBlockRequests() throws Exception {
+        final int[] messages = {0};
+        Peer peer = new Peer(InetAddress.getByName("127.0.0.1")) {
+            @Override
+            public void sendMessage(Message message) {
+                messages[0]++;
+            }
+        };
+        peer.state = Peer.State.Connected;
+        Block block = new Block();
+        Sha256Hash hash = new Sha256Hash(new byte[32]);
+        block.setBlockHash(hash.getBytes());
+        peer.sendGetDataMessageWithTxHashesAndBlockHashes(null, Collections.singletonList(hash));
+        peer.resolveDeferredBlock(hash);
+        assertTrue(peer.hasPendingBlockRequests());
+
+        block.setTxHashes(Collections.singletonList(new byte[32]));
+        peer.deferBlockRequest(block);
+        peer.resolveDeferredBlock(hash);
+        assertEquals(2, messages[0]);
+        assertTrue(peer.hasPendingBlockRequests());
+        assertTrue(peer.deferredBlockHashes().isEmpty());
+
+        block.setTxHashes(Collections.<byte[]>emptyList());
+        peer.deferBlockRequest(block);
+        assertEquals(Collections.singletonList(hash), peer.deferredBlockHashes());
+        peer.resolveDeferredBlock(hash);
+        assertEquals(2, messages[0]);
+        assertFalse(peer.hasPendingBlockRequests());
+    }
 
     @Test
     public void testNormal() throws InterruptedException {

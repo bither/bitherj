@@ -18,26 +18,16 @@ package net.bither.bitherj.utils;
 
 
 import net.bither.bitherj.AbstractApp;
-import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.api.BlockChainDownloadSpvApi;
-import net.bither.bitherj.api.BlockChainGetLatestBlockApi;
 import net.bither.bitherj.api.BtcComDownloadSpvApi;
-import net.bither.bitherj.api.BtcComGetLatestBlockApi;
-import net.bither.bitherj.api.DownloadSpvApi;
 import net.bither.bitherj.api.MempoolSpaceDownloadSpvApi;
-import net.bither.bitherj.api.MempoolSpaceGetLatestBlockApi;
-import net.bither.bitherj.api.http.BitherUrl;
 import net.bither.bitherj.core.Block;
 import net.bither.bitherj.core.BlockChain;
 
 import org.json.JSONException;
 import org.json.JSONObject;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
 
 public class BlockUtil {
-
-    private static final Logger log = LoggerFactory.getLogger(BlockUtil.class);
 
     private static final String VER = "ver";
     private static final String PREV_BLOCK = "prev_block";
@@ -172,55 +162,24 @@ public class BlockUtil {
     }
 
     public synchronized static Block dowloadSpvBlock() throws Exception {
-        if (AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
-            return null;
-        }
-        Block block = null;
         try {
-            MempoolSpaceGetLatestBlockApi mempoolSpaceGetLatestBlockApi = new MempoolSpaceGetLatestBlockApi();
-            mempoolSpaceGetLatestBlockApi.handleHttpGet();
-            block = mempoolSpaceGetLatestBlockApi.getResult();
-        } catch (Exception e) {
-            e.printStackTrace();
-        }
-        if (block == null) {
-            try {
-                block = DownloadSpvApi.getOneSpvBlock();
-            } catch (Exception e) {
-                e.printStackTrace();
+            BlockChain chain = BlockChain.getInstance();
+            if (AbstractApp.bitherjSetting.getDownloadSpvFinish() && chain.getLastBlock() != null) {
+                AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(true);
+                return chain.getLastBlock();
             }
-        }
-        if (block == null) {
-            try {
-                BtcComGetLatestBlockApi btcComGetLatestBlockApi = new BtcComGetLatestBlockApi();
-                btcComGetLatestBlockApi.handleHttpGet();
-                block = btcComGetLatestBlockApi.getResult();
-            } catch (Exception e) {
-                e.printStackTrace();
+            AbstractApp.bitherjSetting.setBitherjDoneSyncFromSpv(false);
+            AbstractApp.bitherjSetting.setDownloadSpvFinish(false);
+            Block block = chain.initializeMainnet();
+            if (chain.isMainnetCheckpoint(block)) {
+                AbstractApp.bitherjSetting.setDownloadSpvFinish(true);
+                AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(true);
             }
-        }
-        if (block == null) {
-            try {
-                BlockChainGetLatestBlockApi blockChainGetLatestBlockApi = new BlockChainGetLatestBlockApi();
-                blockChainGetLatestBlockApi.handleHttpGet();
-                block = blockChainGetLatestBlockApi.getResult();
-            } catch (Exception e) {
-                e.printStackTrace();
-                AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
-                throw e;
-            }
-        }
-        if (block.getBlockNo() % BitherjSettings.INTERVAL == 0) {
-            BlockChain.getInstance().addSPVBlock(block);
-            AbstractApp.bitherjSetting.setDownloadSpvFinish(true);
-            AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(true);
-        } else {
-            log.debug("spv", "service is not vaild");
+            // A non-seed wallet tip is confirmed by the normal peer service.
+            return block;
+        } catch (RuntimeException failure) {
             AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
-            return null;
+            throw failure;
         }
-        return block;
     }
-
-
 }

@@ -248,6 +248,7 @@ public class Block extends Message {
     }
 
     public void verifyDifficultyFromPreviousBlock(Block prev) {
+        if (MainnetHeaders.isCheckpoint(this, prev)) return;
         // checkState(lock.isHeldByCurrentThread());
 
         // Is this supposed to be a difficulty transition point?
@@ -303,16 +304,7 @@ public class Block extends Message {
             newDifficulty = BitherjSettings.proofOfWorkLimit;
         }
 
-        int accuracyBytes = (int) (this.getBlockBits() >>> 24) - 3;
-        BigInteger receivedDifficulty = this.getDifficultyTargetAsInteger();
-
-        // The calculated difficulty is to a higher precision than received, so reduce here.
-        BigInteger mask = BigInteger.valueOf(0xFFFFFFL).shiftLeft(accuracyBytes * 8);
-        newDifficulty = newDifficulty.and(mask);
-
-        if (newDifficulty.compareTo(receivedDifficulty) != 0)
-            throw new VerificationException("Network provided difficulty bits do not match what was calculated: " +
-                    receivedDifficulty.toString(16) + " vs " + newDifficulty.toString(16));
+        verifyRetargetBits(newDifficulty);
     }
 
     public void verifyDifficultyFromPreviousBlock(Block prev, int transitionTime) {
@@ -372,16 +364,21 @@ public class Block extends Message {
             newDifficulty = BitherjSettings.proofOfWorkLimit;
         }
 
-        int accuracyBytes = (int) (this.getBlockBits() >>> 24) - 3;
-        BigInteger receivedDifficulty = this.getDifficultyTargetAsInteger();
+        verifyRetargetBits(newDifficulty);
+    }
 
-        // The calculated difficulty is to a higher precision than received, so reduce here.
-        BigInteger mask = BigInteger.valueOf(0xFFFFFFL).shiftLeft(accuracyBytes * 8);
-        newDifficulty = newDifficulty.and(mask);
-
-        if (newDifficulty.compareTo(receivedDifficulty) != 0)
-            throw new VerificationException("Network provided difficulty bits do not match what was calculated: " +
-                    receivedDifficulty.toString(16) + " vs " + newDifficulty.toString(16));
+    private void verifyRetargetBits(BigInteger target) {
+        // Positive, signed-mantissa encoding used by Bitcoin Core GetCompact().
+        int size = (target.bitLength() + 7) / 8;
+        long mantissa = target.shiftRight(8 * (size - 3)).longValue();
+        if ((mantissa & 0x00800000L) != 0) {
+            mantissa >>>= 8;
+            size++;
+        }
+        long expected = ((long) size << 24) | mantissa;
+        if (getBlockBits() != expected) {
+            throw new VerificationException("Unexpected difficulty bits at retarget: " + Long.toHexString(getBlockBits()));
+        }
     }
 
     @Nullable

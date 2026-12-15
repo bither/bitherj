@@ -51,6 +51,28 @@ public class BlockChain {
     }
 
 
+    public boolean isMainnetCheckpoint(Block block) {
+        return MainnetHeaders.isCheckpoint(block);
+    }
+
+    // An interrupted launch may have written the seed before saving the preference.
+    public synchronized Block initializeMainnet() {
+        Block seed = MainnetHeaders.checkpoint();
+        if (getBlockCount() == 0) {
+            seed.setMain(true);
+            AbstractDb.blockProvider.addBlock(seed);
+        }
+        Block stored = AbstractDb.blockProvider.getLastBlock();
+        if (stored == null || !stored.isMain() || !Arrays.equals(stored.calculateHash(), stored.getBlockHash())
+                || (stored.getBlockNo() == seed.getBlockNo() &&
+                    !Arrays.equals(seed.getBlockHash(), stored.getBlockHash()))) {
+            throw new VerificationException("Invalid stored SPV block");
+        }
+        stored.verifyHeader();
+        lastBlock = stored;
+        return stored;
+    }
+
     public void addSPVBlock(Block block) {
         // only none block need add spv block
         if (this.getBlockCount() == 0) {
@@ -123,6 +145,7 @@ public class BlockChain {
             return 0;
         }
         ArrayList<Block> blocksToAdd = new ArrayList<Block>();
+        int known = 0;
         Block prev = getLastBlock();
         if (prev == null) {
             log.warn("pre block is null");
@@ -132,7 +155,8 @@ public class BlockChain {
             Block block = blocks.get(i);
             if (!Arrays.equals(prev.getBlockHash(), block.getBlockPrev())) {
                 Block alreadyIn = getBlock(block.getBlockHash());
-                if (alreadyIn != null) {
+                if (alreadyIn != null && alreadyIn.isMain()) {
+                    known++;
                     log.debug("Block is already in, No." + alreadyIn.getBlockNo());
                     continue;
                 } else {
@@ -142,7 +166,8 @@ public class BlockChain {
             }
             block.setBlockNo(prev.getBlockNo() + 1);
             try {
-                block.verifyDifficultyFromPreviousBlock(prev);
+                block.verifyHeader();
+                verifyBatchDifficulty(block, prev, getLastBlock(), blocksToAdd);
             } catch (Exception e) {
                 e.printStackTrace();
                 break;
@@ -156,7 +181,7 @@ public class BlockChain {
             addBlocks(blocksToAdd);
             lastBlock = blocksToAdd.get(blocksToAdd.size() - 1);
         }
-        return blocksToAdd.size();
+        return known + blocksToAdd.size();
     }
 
     /*
@@ -167,7 +192,11 @@ public class BlockChain {
         Block prev = AbstractDb.blockProvider.getBlock(block.getBlockPrev());
 
         if (prev == null) {
-
+            Block stored = AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash());
+            if (stored != null) {
+                block.setBlockNo(stored.getBlockNo());
+                return true;
+            }
             log.debug("prev block is null, prev hash is : " + Utils.hashToString(block.getBlockPrev()));
 //            DDLogDebug(@"%@:%d relayed orphan block %@, previous %@, last block is %@, height %d", peer.host, peer.port,
 //                    block.blockHash, block.prevBlock, self.lastBlock.blockHash, self.lastBlock.height);
@@ -232,10 +261,45 @@ public class BlockChain {
         return result;
     }
 
+    private void verifyBatchDifficulty(Block block, Block prev, Block batchParent, List<Block> batch) {
+        int periodStartTime = 0;
+        int interval = BitherjSettings.BLOCK_DIFFICULTY_INTERVAL;
+        if (block.getBlockNo() % interval == 0) {
+            // The pinned header fixes the target even if earlier blocks were pruned.
+            if (MainnetHeaders.isCheckpoint(block, prev)) return;
+            int start = block.getBlockNo() - interval;
+            Block cursor = batchParent;
+            if (start > batchParent.getBlockNo()) {
+                cursor = batch.get(start - batchParent.getBlockNo() - 1);
+            }
+            while (cursor != null && cursor.getBlockNo() > start) {
+                cursor = getBlock(cursor.getBlockPrev());
+            }
+            if (cursor == null || cursor.getBlockNo() != start) {
+                throw new VerificationException("Missing first block of difficulty period");
+            }
+            periodStartTime = cursor.getBlockTime();
+        }
+        block.verifyDifficultyFromPreviousBlock(prev, periodStartTime);
+    }
+
     public int relayedBlocks(List<Block> blocks) throws VerificationException {
         if (blocks == null || blocks.size() == 0) {
             return 0;
         }
+        // A restarted download may repeat filtered blocks already on the wallet chain.
+        int known = 0;
+        while (known < blocks.size()) {
+            Block block = blocks.get(known);
+            if (Arrays.equals(block.getBlockPrev(), lastBlock.getBlockHash())) break;
+            Block stored = AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash());
+            if (stored == null) break;
+            block.setBlockNo(stored.getBlockNo());
+            AbstractDb.txProvider.confirmTx(stored.getBlockNo(), block.getTxHashes());
+            known++;
+        }
+        if (known == blocks.size()) return known;
+        blocks = blocks.subList(known, blocks.size());
         Block prev = null;
         Block first = blocks.get(0);
         int rollbackBlockNo = 0;
@@ -248,33 +312,14 @@ public class BlockChain {
         if (prev == null) {
             return 0;
         }
+        Block batchParent = prev;
         for (Block block : blocks) {
             if (!Arrays.equals(block.getBlockPrev(), prev.getBlockHash())) {
                 return 0;
             }
             block.setBlockNo(prev.getBlockNo() + 1);
             try {
-                int transitionTime = 0;
-                if (block.getBlockNo() % BitherjSettings.BLOCK_DIFFICULTY_INTERVAL == 0) {
-                    // We need to find a block far back in the chain. It's OK that this is expensive because it only occurs every
-                    // two weeks after the initial block chain download.
-                    long now = System.currentTimeMillis();
-                    Block cursor = first;
-                    for (int i = 0; i < BitherjSettings.BLOCK_DIFFICULTY_INTERVAL - block.getBlockNo() + first.getBlockNo(); i++) {
-                        if (cursor == null) {
-                            // This should never happen. If it does, it means we are following an incorrect or busted chain.
-                            throw new VerificationException(
-                                    "Difficulty transition point but we did not find a way back to the genesis block.");
-                        }
-                        cursor = getBlock(cursor.getBlockPrev());
-                    }
-                    long elapsed = System.currentTimeMillis() - now;
-                    if (elapsed > 50)
-                        log.info("Difficulty transition traversal took {}msec", elapsed);
-
-                    transitionTime = cursor.getBlockTime();
-                }
-                block.verifyDifficultyFromPreviousBlock(prev, transitionTime);
+                verifyBatchDifficulty(block, prev, batchParent, blocks);
             } catch (Exception e) {
                 e.printStackTrace();
                 return 0;
@@ -291,7 +336,7 @@ public class BlockChain {
             AbstractDb.txProvider.confirmTx(block.getBlockNo(), block.getTxHashes());
         }
         this.lastBlock = blocks.get(blocks.size() - 1);
-        return blocks.size();
+        return known + blocks.size();
     }
 
     private void extendMainChain(Block block) {

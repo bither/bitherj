@@ -39,6 +39,11 @@ public abstract class ISetting {
 
     public abstract void setDownloadSpvFinish(boolean finish);
 
+    // Optional for clients that don't persist SPV progress.
+    public String getMainnetResumeRecord() { return null; }
+
+    public void setMainnetResumeRecord(String record) { }
+
     public abstract QRCodeUtil.QRQuality getQRQuality();
 
     public abstract BitherjSettings.TransactionFeeMode getTransactionFeeMode();
