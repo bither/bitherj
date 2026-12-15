@@ -36,6 +36,7 @@ import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Random;
+import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.CancellationException;
@@ -77,7 +78,7 @@ public class PeerManager {
     private double filterFpRate;
 
     private int connectFailure;
-    private final HashSet<Peer> connectedPeers;
+    private final Set<Peer> connectedPeers;
     private final HashSet<Peer> abandonPeers;
     private final HashMap<Sha256Hash, HashSet<Peer>> txRelays;
     private final HashMap<Sha256Hash, Tx> publishedTx;
@@ -158,7 +159,7 @@ public class PeerManager {
     private PeerManager() {
         running = new AtomicBoolean(false);
         connected = new AtomicBoolean(false);
-        connectedPeers = new HashSet<Peer>();
+        connectedPeers = Collections.synchronizedSet(new HashSet<Peer>());
         abandonPeers = new HashSet<Peer>();
         txRelays = new HashMap<Sha256Hash, HashSet<Peer>>();
         publishedTx = new HashMap<Sha256Hash, Tx>();
@@ -195,7 +196,7 @@ public class PeerManager {
                 this.connectFailure = 0;
             }
             if (connectedPeers.size() > 0) {
-                for (Peer peer : connectedPeers) {
+                for (Peer peer : getConnectedPeers()) {
                     peer.connectError();
                     peer.disconnect();
                     abandonPeers.add(peer);
@@ -218,7 +219,7 @@ public class PeerManager {
                 executor.submit(new Runnable() {
                     @Override
                     public void run() {
-                        for (Peer peer : connectedPeers) {
+                        for (Peer peer : getConnectedPeers()) {
                             peer.disconnect();
                         }
                     }
@@ -254,10 +255,12 @@ public class PeerManager {
             @Override
             public void run() {
                 restoreHeaders();
-                Iterator<Peer> iterator = connectedPeers.iterator();
-                while (iterator.hasNext()) {
-                    if (iterator.next().state == Peer.State.Disconnected) {
-                        iterator.remove();
+                synchronized (connectedPeers) {
+                    Iterator<Peer> iterator = connectedPeers.iterator();
+                    while (iterator.hasNext()) {
+                        if (iterator.next().state == Peer.State.Disconnected) {
+                            iterator.remove();
+                        }
                     }
                 }
                 log.info("reconnect {},{}", connectedPeers.size(), getMaxPeerConnect());
@@ -269,8 +272,7 @@ public class PeerManager {
                     if (connectedPeers.size() >= getMaxPeerConnect()) {
                         break;
                     }
-                    if (!connectedPeers.contains(p)) {
-                        connectedPeers.add(p);
+                    if (connectedPeers.add(p)) {
                         p.connect();
                     }
                 }
@@ -286,6 +288,7 @@ public class PeerManager {
     }
 
     public List<Peer> getConnectedPeers() {
+        // Iterate a snapshot so peer callbacks never run under the set lock.
         return new CopyOnWriteArrayList<Peer>(connectedPeers);
     }
 
@@ -447,7 +450,7 @@ public class PeerManager {
     private void checkPendingRestore() {
         if (!isRunning() || syncTarget != null || connectedPeers.isEmpty()
                 || AbstractApp.bitherjSetting.getDownloadSpvFinish()) return;
-        for (Peer candidate : connectedPeers) {
+        for (Peer candidate : getConnectedPeers()) {
             if (candidate.state == Peer.State.Connecting || (candidate.state == Peer.State.Connected
                     && (candidate.checkingHeaders() || !candidate.needsHeaderRefresh))) return;
         }
@@ -563,7 +566,7 @@ public class PeerManager {
         synchronizing = false;
         syncStartHeight = 0;
 
-        for (Peer p : connectedPeers) { // after syncing, load filters and get mempools from the
+        for (Peer p : getConnectedPeers()) { // after syncing, load filters and get mempools from the
             // other peers
             if (p != downloadingPeer) {
                 p.sendFilterLoadMessage(bloomFilterForPeer(p));
@@ -718,7 +721,7 @@ public class PeerManager {
                         // the new
                         // wallet addresses
 
-                        for (Peer p : connectedPeers) {
+                        for (Peer p : getConnectedPeers()) {
                             p.sendFilterLoadMessage(bloomFilterForPeer(p));
                         }
                     }
@@ -753,7 +756,7 @@ public class PeerManager {
     private void finishFilteredBlock(Peer fromPeer, Block block) {
         Sha256Hash hash = new Sha256Hash(block.getBlockHash());
         fromPeer.finishedBlockRequest(hash);
-        for (Peer peer : connectedPeers) {
+        for (Peer peer : getConnectedPeers()) {
             if (peer != fromPeer) peer.resolveDeferredBlock(hash);
         }
     }
@@ -785,7 +788,7 @@ public class PeerManager {
 
     private Peer bestVerifiedPeer() {
         Peer best = null;
-        for (Peer candidate : connectedPeers) {
+        for (Peer candidate : getConnectedPeers()) {
             if (candidate.state != Peer.State.Connected || candidate.needsHeaderRefresh
                     || (candidate != downloadingPeer && candidate.checkingHeaders())) continue;
             int work = best == null ? 1 : candidate.compareChainWork(best);
@@ -1146,7 +1149,7 @@ public class PeerManager {
 //                    p.sendFilterLoadMessage(getBloomFilter());
 //                }
                 if (connectedPeers.size() > 0) {
-                    Iterator<Peer> iterator = connectedPeers.iterator();
+                    Iterator<Peer> iterator = getConnectedPeers().iterator();
                     Sha256Hash hash = new Sha256Hash(tx.getTxHash());
                     if (iterator.hasNext()) {
                         iterator.next();
@@ -1400,7 +1403,7 @@ public class PeerManager {
             @Override
             public void run() {
                 cancelPublishTxTimeoutTimer(txHash);
-                for (Peer peer : connectedPeers) {
+                for (Peer peer : getConnectedPeers()) {
                     peer.disconnect();
                 }
             }
