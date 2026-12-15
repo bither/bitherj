@@ -20,8 +20,11 @@ package net.bither.bitherj.qrcode;
 import net.bither.bitherj.utils.Utils;
 
 import java.util.List;
+import java.util.regex.Pattern;
 
 public class QRCodeTransportPage {
+    private static final Pattern PAGE_NUMBER = Pattern.compile("[+-]?[0-9]+");
+    private static final Pattern PUBLIC_KEY = Pattern.compile("\\+?(?:0[23][0-9a-fA-F]{64}|04[0-9a-fA-F]{128})");
     private int mCurrentPage;
     private int mSumPage;
     private String mContent;
@@ -68,10 +71,28 @@ public class QRCodeTransportPage {
         }
         QRCodeTransportPage qrCodetTransportPage = new QRCodeTransportPage();
         String[] strArray = QRCodeUtil.splitString(text);
-        if (Utils.isInteger(strArray[0]) && Utils.isInteger(strArray[1])) {
+        if (strArray.length == 0 || (strArray.length == 1 && Utils.isInteger(strArray[0]))) return null;
+        if (strArray.length >= 2 && PAGE_NUMBER.matcher(strArray[0]).matches()
+                && PAGE_NUMBER.matcher(strArray[1]).matches()) {
+            if (strArray[0].startsWith("-") || strArray[1].startsWith("-")) return null;
+            int lastPage;
+            int currentPage;
+            try {
+                lastPage = Integer.parseInt(strArray[0]);
+                currentPage = Integer.parseInt(strArray[1]);
+            } catch (NumberFormatException e) {
+                // Legacy unpaged lists can start with two public keys made entirely of digits.
+                for (String field : strArray) {
+                    if (!PUBLIC_KEY.matcher(field).matches()) return null;
+                }
+                qrCodetTransportPage.setContent(text);
+                return qrCodetTransportPage;
+            }
+            if (lastPage == Integer.MAX_VALUE || currentPage > lastPage) return null;
             int length = strArray[0].length() + strArray[1].length() + 2;
-            qrCodetTransportPage.setSumPage(Integer.valueOf(strArray[0]) + 1);
-            qrCodetTransportPage.setCurrentPage(Integer.valueOf(strArray[1]));
+            if (length >= text.length()) return null;
+            qrCodetTransportPage.setSumPage(lastPage + 1);
+            qrCodetTransportPage.setCurrentPage(currentPage);
             qrCodetTransportPage.setContent(text.substring(length));
         } else {
             qrCodetTransportPage.setContent(text);
