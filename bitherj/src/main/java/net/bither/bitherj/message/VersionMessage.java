@@ -51,6 +51,7 @@ public class VersionMessage extends Message {
      * A services flag that denotes whether the peer has a copy of the block chain or not.
      */
     public static final int NODE_NETWORK = 1;
+    public static final int NODE_BLOOM = 1 << 2;
     /**
      * Indicates that a node can be asked for blocks and transactions including witness data.
      */
@@ -345,7 +346,8 @@ public class VersionMessage extends Message {
      * property is true.
      */
     public boolean isBloomFilteringSupported() {
-        return clientVersion >= FilteredBlockMessage.MIN_PROTOCOL_VERSION;
+        return clientVersion >= FilteredBlockMessage.MIN_PROTOCOL_VERSION &&
+                (clientVersion < 70011 || (localServices & NODE_BLOOM) != 0);
     }
 
     /** Returns true if a peer can be asked for blocks and transactions including witness data. */

@@ -105,7 +105,7 @@ public class Out extends Message {
     public Out(Tx tx, byte[] msg, int offset) {
         super(msg, offset);
         this.tx = tx;
-        this.txHash = this.tx.getTxHash();
+        // Tx.parse assigns the txid once the transaction is complete.
     }
 
     public Out(Tx parent, long value, String to) {

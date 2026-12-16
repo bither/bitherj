@@ -737,7 +737,7 @@ public abstract class AbstractTxProvider extends AbstractProvider implements ITx
                 return null;
             }
         });
-        return outItems.get(0);
+        return outItems.isEmpty() ? null : outItems.get(0);
 
     }
     public int txCount(String address) {

@@ -348,6 +348,9 @@ public abstract class Message {
     }
 
     protected byte[] readBytes(int length) throws ProtocolException {
+        if (length < 0 || length > bytes.length - cursor) {
+            throw new ProtocolException("Invalid byte string length");
+        }
         try {
             byte[] b = new byte[length];
             System.arraycopy(bytes, cursor, b, 0, length);

@@ -28,12 +28,16 @@ import net.bither.bitherj.utils.Utils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.net.InetAddress;
+import java.nio.channels.NotYetConnectedException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Random;
 import java.util.Set;
@@ -47,6 +51,7 @@ import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -59,26 +64,36 @@ public class PeerManager {
 
     private static final int MaxPeerCount = 100;
     private static final int MaxConnectFailure = 20;
+    private static final int FIRST_RETRY_SECONDS = 5;
+    private static final int MAX_RETRY_SECONDS = 60;
 
     private static Object newInstanceLock = new Object();
 
     private static PeerManager instance;
 
-    private PeerManagerExecutorService executor;
+    private final PeerManagerExecutorService executor;
+    private final Timer peerTimer;
 
     private AtomicBoolean running;
     private AtomicBoolean connected;
+    // Multiple stop/start pairs can queue before the single executor detaches the old sockets.
+    private final AtomicInteger pendingPeerCleanups = new AtomicInteger();
 
     private long tweak, syncStartHeight, filterUpdateHeight;
     private long lastRelayTime;
 //    public long earliestKeyTime;
 
+    private final Object bloomFilterLock = new Object();
     private BloomFilter bloomFilter;
     private int bloomFilterElementCount;
     private double filterFpRate;
 
     private int connectFailure;
+    private volatile int nextRetrySeconds = FIRST_RETRY_SECONDS;
+    private volatile ReconnectTask pendingReconnect;
     private final Set<Peer> connectedPeers;
+    // A cached DNS answer can point straight back at the socket that just closed.
+    private final HashMap<InetAddress, Long> retryAfter = new HashMap<InetAddress, Long>();
     private final HashSet<Peer> abandonPeers;
     private final HashMap<Sha256Hash, HashSet<Peer>> txRelays;
     private final HashMap<Sha256Hash, Tx> publishedTx;
@@ -88,6 +103,7 @@ public class PeerManager {
     // A caught-up wallet can have a verified sync target without an active download.
     private volatile Peer syncTarget;
     private volatile Peer refreshingStandby;
+    private RelaySearch relaySearch;
     private volatile MainnetHeaders cachedHeaders;
     private boolean resumeLoaded;
     private String savedRecord;
@@ -134,10 +150,10 @@ public class PeerManager {
     }
 
     private Timer syncTimeOutTimer;
-    private HashMap<Sha256Hash, Timer> publishTxTimeoutTimers;
+    private final HashMap<Sha256Hash, TimerTask> publishTimeouts = new HashMap<Sha256Hash, TimerTask>();
 
     private boolean onlyBroadcasting = false;
-    private String customPeerDnsOrIp;
+    private volatile String customPeerDnsOrIp;
     private int customPeerPort = BitherjSettings.port;
 
     public static final PeerManager instance() {
@@ -157,6 +173,12 @@ public class PeerManager {
     }
 
     private PeerManager() {
+        this(new PeerManagerExecutorService(), new Timer("Peer timers", true), AbstractDb.txProvider.getPublishedTxs());
+    }
+
+    PeerManager(PeerManagerExecutorService executor, Timer peerTimer, List<Tx> published) {
+        this.executor = executor;
+        this.peerTimer = peerTimer;
         running = new AtomicBoolean(false);
         connected = new AtomicBoolean(false);
         connectedPeers = Collections.synchronizedSet(new HashSet<Peer>());
@@ -164,13 +186,7 @@ public class PeerManager {
         txRelays = new HashMap<Sha256Hash, HashSet<Peer>>();
         publishedTx = new HashMap<Sha256Hash, Tx>();
         tweak = new Random().nextLong();
-//        earliestKeyTime = new Date().getTime() / 1000;//TODO how to set this field
-        executor = new PeerManagerExecutorService();
-        initPublishedTx();
-    }
-
-    private void initPublishedTx() {
-        for (Tx tx : AbstractDb.txProvider.getPublishedTxs()) {
+        for (Tx tx : published) {
             if (tx.getBlockNo() == Tx.TX_UNCONFIRMED) {
                 publishedTx.put(new Sha256Hash(tx.getTxHash()), tx);
             }
@@ -179,60 +195,62 @@ public class PeerManager {
     }
 
     public boolean isConnected() {
-        return connected.get();
+        return connected.get() && pendingPeerCleanups.get() == 0;
     }
 
     public boolean isRunning() {
         return running.get();
     }
 
-    public void start() {
-        if (!running.getAndSet(true)) {
-            syncTarget = null;
-            refreshingStandby = null;
-            log.info("peer manager start");
-            bloomFilter = null;
-            if (this.connectFailure >= MAX_CONNECT_FAILURE_COUNT) {
-                this.connectFailure = 0;
-            }
-            if (connectedPeers.size() > 0) {
-                for (Peer peer : getConnectedPeers()) {
-                    peer.connectError();
-                    peer.disconnect();
-                    abandonPeers.add(peer);
-                }
-                connectedPeers.clear();
-            }
-            reconnect();
-        } else {
-            log.info("peer manager call start, but it is connected already");
+    public synchronized void start() {
+        if (running.getAndSet(true)) {
+            if (!isConnected()) requestReconnectNow();
+            return;
         }
+        log.info("peer manager start");
+        connectFailure = 0;
+        nextRetrySeconds = FIRST_RETRY_SECONDS;
+        reconnect();
     }
 
-    public void stop() {
-        if (running.getAndSet(false)) {
-            log.info("peer manager stop");
-            if (connected.getAndSet(false)) {
-                bloomFilter = null;
-                sendConnectedChangeBroadcast();
-                executor.getQueue().clear();
-                executor.submit(new Runnable() {
-                    @Override
-                    public void run() {
-                        for (Peer peer : getConnectedPeers()) {
-                            peer.disconnect();
-                        }
-                    }
-                });
+    public synchronized void stop() {
+        if (!running.getAndSet(false)) return;
+        pendingPeerCleanups.incrementAndGet();
+        log.info("peer manager stop");
+        cancelReconnect();
+        if (connected.getAndSet(false)) sendConnectedChangeBroadcast();
+        // A manager with only pending handshakes is also running. Detach those peers
+        // before a subsequent start, so a late close cannot remove their replacements.
+        executor.submit(new Runnable() {
+            @Override
+            public void run() {
+                connected.set(false);
+                syncTarget = refreshingStandby = downloadingPeer = null;
+                synchronizing = false;
+                syncStartHeight = 0;
+                List<Peer> previous = getConnectedPeers();
+                connectedPeers.clear();
+                for (TimerTask timeout : publishTimeouts.values()) timeout.cancel();
+                publishTimeouts.clear();
+                // Clear before the next queued connect, without making the caller wait on the DB.
+                requestBloomFilterRecalculate();
+                pendingPeerCleanups.decrementAndGet();
+                resetRelaySearch();
+                cancelTimeoutTimer();
+                retryAfter.clear();
+                for (Peer peer : previous) {
+                    peer.disconnect();
+                    for (Set<Peer> relays : txRelays.values()) relays.remove(peer);
+                }
+                if (!previous.isEmpty()) sendPeerCountChangeNotification();
             }
-        } else {
-            log.info("peer manager call stop, but it does not running");
-        }
+        });
     }
 
     public void notifyMaxConnectedPeerCountChange() {
         if (running.get()) {
-            reconnect();
+            requestReconnectNow();
+            checkMempoolPeers();
         }
     }
 
@@ -247,44 +265,91 @@ public class PeerManager {
         return lastBlock == null ? 0 : lastBlock.getBlockNo();
     }
 
-    private void reconnect() {
-        if (!running.get()) {
+    // One outstanding attempt covers a burst of socket failures. A foreground or
+    // network event may expedite a delayed attempt, but must not duplicate a DNS lookup.
+    private final class ReconnectTask extends TimerTask {
+        volatile boolean delayed;
+
+        ReconnectTask(boolean delayed) {
+            this.delayed = delayed;
+        }
+
+        @Override
+        public void run() {
+            delayed = false;
+            executor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    connectPeers(ReconnectTask.this);
+                }
+            });
+        }
+    }
+
+    private synchronized void cancelReconnect() {
+        if (pendingReconnect != null) {
+            pendingReconnect.cancel();
+            pendingReconnect = null;
+        }
+    }
+
+    public synchronized void requestReconnectNow() {
+        if (pendingReconnect != null && pendingReconnect.delayed) cancelReconnect();
+        reconnect();
+    }
+
+    private synchronized void reconnect() {
+        if (!isRunning() || pendingReconnect != null) return;
+        pendingReconnect = new ReconnectTask(false);
+        pendingReconnect.run();
+    }
+
+    private synchronized void retryConnection() {
+        if (!isRunning() || pendingReconnect != null) return;
+        if (connectedPeers.isEmpty() && !AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+            // The initial restore screen has its own failure notification and retry action.
+            AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+            stop();
             return;
         }
-        executor.submit(new Runnable() {
-            @Override
-            public void run() {
-                restoreHeaders();
-                synchronized (connectedPeers) {
-                    Iterator<Peer> iterator = connectedPeers.iterator();
-                    while (iterator.hasNext()) {
-                        if (iterator.next().state == Peer.State.Disconnected) {
-                            iterator.remove();
-                        }
-                    }
-                }
-                log.info("reconnect {},{}", connectedPeers.size(), getMaxPeerConnect());
-                if (connectedPeers.size() >= getMaxPeerConnect()) {
-                    return;
-                }
-                HashSet<Peer> peers = bestPeers();
-                for (Peer p : peers) {
-                    if (connectedPeers.size() >= getMaxPeerConnect()) {
-                        break;
-                    }
-                    if (connectedPeers.add(p)) {
-                        p.connect();
-                    }
-                }
-                sendPeerCountChangeNotification();
-                if (connectedPeers.size() == 0) {
-                    if (!AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
-                        AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
-                    }
-                    stop();
+        connectFailure = 0;
+        log.info("Retrying peer discovery in {} seconds", nextRetrySeconds);
+        pendingReconnect = new ReconnectTask(true);
+        peerTimer.schedule(pendingReconnect, nextRetrySeconds * 1000L);
+        nextRetrySeconds = Math.min(nextRetrySeconds * 2, MAX_RETRY_SECONDS);
+    }
+
+    long nanoTime() {
+        return System.nanoTime();
+    }
+
+    private void connectPeers(ReconnectTask attempt) {
+        if (pendingReconnect != attempt || !isRunning()) return;
+        int before = connectedPeers.size();
+        try {
+            restoreHeaders();
+            log.info("reconnect {},{}", connectedPeers.size(), getMaxPeerConnect());
+            if (connectedPeers.size() >= getMaxPeerConnect()) return;
+            long now = nanoTime();
+            Iterator<Long> deadlines = retryAfter.values().iterator();
+            while (deadlines.hasNext()) {
+                if (now - deadlines.next() >= 0) deadlines.remove();
+            }
+            for (Peer peer : bestPeers()) {
+                // DNS can finish after a manual stop or a network policy change.
+                if (pendingReconnect != attempt || !isRunning() || connectedPeers.size() >= getMaxPeerConnect()) break;
+                if (retryAfter.containsKey(peer.getPeerAddress())) continue;
+                if (connectedPeers.add(peer)) peer.connect();
+            }
+            sendPeerCountChangeNotification();
+        } finally {
+            synchronized (this) {
+                if (pendingReconnect == attempt) {
+                    pendingReconnect = null;
+                    if (connectedPeers.size() == before && before < getMaxPeerConnect()) retryConnection();
                 }
             }
-        });
+        }
     }
 
     public List<Peer> getConnectedPeers() {
@@ -292,34 +357,35 @@ public class PeerManager {
         return new CopyOnWriteArrayList<Peer>(connectedPeers);
     }
 
-    private HashSet<Peer> bestPeers() {
-        HashSet<Peer> peers = new HashSet<Peer>();
-        HashSet<Peer> customPeers = getPeersFromCustomPeer();
-        peers.addAll(customPeers);
-        if (peers.size() < getMaxPeerConnect()) {
-            peers.addAll(AbstractDb.peerProvider.getPeersWithLimit(getMaxPeerConnect() - peers.size()));
+    Set<Peer> bestPeers() {
+        int limit = getMaxPeerConnect();
+        Set<Peer> peers = new LinkedHashSet<Peer>(getPeersFromCustomPeer());
+        if (peers.size() < limit) {
+            addAvailable(peers, AbstractDb.peerProvider.getPeersWithLimit(limit + retryAfter.size()));
         }
         log.info("{} dbpeers", peers.size());
-        if (peers.size() < getMaxPeerConnect()) {
-            AbstractDb.peerProvider.recreate();
-            AbstractDb.peerProvider.addPeers(new ArrayList<Peer>(peers));
-            HashSet<Peer> dnsPeers = getPeersFromDns();
-            if (dnsPeers.size() > 0) {
-                peers.clear();
-                peers.addAll(customPeers);
-                peers.addAll(AbstractDb.peerProvider.getPeersWithLimit(getMaxPeerConnect() - peers.size()));
-            }
+        if (peers.size() < limit) {
+            // A temporarily unreachable seed must not invalidate cached addresses.
+            DnsDiscovery dns = DnsDiscovery.instance();
+            addSeedPeers(peers, dns.getBloomPeers(5, TimeUnit.SECONDS));
+            if (peers.size() < limit) addSeedPeers(peers, dns.getPeers(5, TimeUnit.SECONDS));
         }
         log.info("{} totalpeers", peers.size());
         return peers;
     }
 
-    private HashSet<Peer> getPeersFromDns() {
-        HashSet<Peer> peers = new HashSet<Peer>();
-        Peer[] ps = DnsDiscovery.instance().getPeers(5, TimeUnit.SECONDS);
-        Collections.addAll(peers, ps);
-        AbstractDb.peerProvider.addPeers(new ArrayList<Peer>(peers));
-        return peers;
+    private void addAvailable(Set<Peer> peers, List<Peer> candidates) {
+        for (Peer peer : candidates) {
+            if (!retryAfter.containsKey(peer.getPeerAddress())) peers.add(peer);
+        }
+    }
+
+    private void addSeedPeers(Set<Peer> peers, Peer[] seeds) {
+        Set<Peer> available = new LinkedHashSet<Peer>();
+        addAvailable(available, Arrays.asList(seeds));
+        if (available.isEmpty()) return;
+        AbstractDb.peerProvider.addPeers(new ArrayList<Peer>(available));
+        peers.addAll(available);
     }
 
     private HashSet<Peer> getPeersFromCustomPeer() {
@@ -328,6 +394,7 @@ public class PeerManager {
             return peers;
         }
         Peer[] ps = DnsDiscovery.instance().getPeers(customPeerDnsOrIp, customPeerPort, 5, TimeUnit.SECONDS);
+        for (Peer peer : ps) peer.setCustomPeer();
         Collections.addAll(peers, ps);
         AbstractDb.peerProvider.addPeers(new ArrayList<Peer>(peers));
         return peers;
@@ -340,17 +407,28 @@ public class PeerManager {
     }
 
     private void abandonPeer(final Peer peer) {
-        peer.connectError();
-        peer.disconnect();
-        connectedPeers.remove(peer);
+        if (!isCurrentPeer(peer)) return;
         abandonPeers.add(peer);
-        reconnect();
+        peer.disconnect();
     }
 
-    private void addRelayedPeers(final List<Peer> peers) {
-        executor.submit(new Runnable() {
+    private boolean isCurrentPeer(Peer peer) {
+        if (!isRunning() || pendingPeerCleanups.get() != 0) return false;
+        // Peer.equals compares IP addresses. A previous socket to the same IP can
+        // close well after its timeout and after a replacement has connected.
+        synchronized (connectedPeers) {
+            for (Peer active : connectedPeers) {
+                if (active == peer) return true;
+            }
+        }
+        return false;
+    }
+
+    private void addRelayedPeers(final Peer fromPeer, final List<Peer> peers) {
+        executor.submitRelay(new Runnable() {
             @Override
             public void run() {
+                if (!isCurrentPeer(fromPeer)) return;
                 ArrayList<Peer> result = new ArrayList<Peer>();
                 for (Peer peer : peers) {
                     if (!abandonPeers.contains(peer)) {
@@ -376,16 +454,131 @@ public class PeerManager {
                 address.setBlockHeight(txHashes, height);
             }
 
-            // remove confirmed tx from publish list and relay counts
-            for (byte[] hash : txHashes) {
-                publishedTx.remove(new Sha256Hash(hash));
-                txRelays.remove(new Sha256Hash(hash));
-            }
+            removeConfirmedTransactions(txHashes);
+        }
+    }
+
+    // Both single and batched blocks are accepted on the manager executor.
+    void removeConfirmedTransactions(List<byte[]> txHashes) {
+        if (txHashes == null) return;
+        for (byte[] txHash : txHashes) {
+            Sha256Hash hash = new Sha256Hash(txHash);
+            publishedTx.remove(hash);
+            txRelays.remove(hash);
+            TimerTask timeout = publishTimeouts.remove(hash);
+            if (timeout != null) timeout.cancel();
         }
     }
 
     public void peerConnected(final Peer peer) {
+        if (peer.isRelayProbe()) {
+            executor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    acceptRelayProbe(peer);
+                }
+            });
+            return;
+        }
         peerHeadersVerified(peer, null);
+    }
+
+    // Accessed only on the manager executor. At most one extra handshake at a time, with
+    // a bounded candidate list per start. A failed search leaves the wallet peers intact.
+    private final class RelaySearch implements Runnable {
+        final ArrayDeque<Peer> candidates = new ArrayDeque<Peer>();
+        Peer probe;
+
+        // Only resolve seed names off the manager executor. All peer state stays on it.
+        @Override
+        public void run() {
+            final Peer[] seeds = DnsDiscovery.instance().getBloomPeers(5, TimeUnit.SECONDS);
+            executor.submit(new Runnable() {
+                @Override
+                public void run() {
+                    if (RelaySearch.this != relaySearch || !isRunning()) return;
+                    addCandidates(Arrays.asList(seeds));
+                    if (candidates.size() < BitherjSettings.MaxPeerConnections) {
+                        addCandidates(AbstractDb.peerProvider.getPeersWithLimit(MaxPeerCount));
+                    }
+                    tryNextRelay();
+                }
+            });
+        }
+
+        private void addCandidates(List<Peer> choices) {
+            for (Peer peer : choices) {
+                if (candidates.size() == BitherjSettings.MaxPeerConnections) break;
+                if (!connectedPeers.contains(peer) && !candidates.contains(peer)) candidates.add(peer);
+            }
+        }
+    }
+
+    private void resetRelaySearch() {
+        if (relaySearch != null && relaySearch.probe != null) relaySearch.probe.disconnect();
+        relaySearch = null;
+    }
+
+    static Peer relayStandby(List<Peer> peers, Peer target, Peer downloading) {
+        Peer standby = null;
+        for (Peer peer : peers) {
+            if (peer.state != Peer.State.Connected || !peer.highFeeFilter()) return null;
+            if (peer != target && peer != downloading && peer.idleForReplacement()) standby = peer;
+        }
+        return standby;
+    }
+
+    private Peer relayStandby() {
+        if (!isRunning() || synchronizing || syncTarget == null || refreshingStandby != null
+                || isOnlyBroadcasting() || !Utils.isEmpty(customPeerDnsOrIp)
+                || !AbstractApp.bitherjSetting.isApplicationRunInForeground() || !doneSyncFromSPV()
+                || connectedPeers.size() != BitherjSettings.MaxPeerConnections) return null;
+        return relayStandby(getConnectedPeers(), syncTarget, downloadingPeer);
+    }
+
+    void checkMempoolPeers() {
+        if (!isRunning()) return;
+        executor.submit(new Runnable() {
+            @Override
+            public void run() {
+                if (relaySearch != null) {
+                    tryNextRelay();
+                } else if (relayStandby() != null) {
+                    relaySearch = new RelaySearch();
+                    new Thread(relaySearch, "Mempool peer discovery").start();
+                }
+            }
+        });
+    }
+
+    private void tryNextRelay() {
+        if (relaySearch.probe != null) return;
+        while (!relaySearch.candidates.isEmpty() && relayStandby() != null) {
+            Peer candidate = relaySearch.candidates.remove();
+            if (connectedPeers.contains(candidate)) continue;
+            relaySearch.probe = candidate;
+            candidate.setRelayProbe(true);
+            candidate.connect();
+            return;
+        }
+    }
+
+    private void acceptRelayProbe(Peer candidate) {
+        Peer standby = relayStandby();
+        Block tip = BlockChain.getInstance().getLastBlock();
+        if (relaySearch == null || relaySearch.probe != candidate || standby == null
+                || candidate.state != Peer.State.Connected || !candidate.lowFeeFilter()
+                || tip == null || !Arrays.equals(candidate.verifiedHeaders().tip().getBlockHash(), tip.getBlockHash())
+                || !connectedPeers.add(candidate)) {
+            candidate.disconnect();
+            return;
+        }
+        relaySearch.probe = null;
+        candidate.setRelayProbe(false);
+        AbstractDb.peerProvider.addPeers(Collections.singletonList(candidate));
+        peerHeadersVerified(candidate, null);
+        standby.disconnect();
+        log.info("Selected a verified peer with a lower fee filter for mempool sync");
     }
 
     void peerHeadersVerified(final Peer peer, final MainnetHeaders refreshed) {
@@ -402,19 +595,16 @@ public class PeerManager {
                 });
                 return;
             }
-            if (!connected.getAndSet(true)) {
-                sendConnectedChangeBroadcast();
-            }
-            if (refreshed == null) {
-                log.info("Peer {} connected", peer.getPeerAddress().getHostAddress());
-                connectFailure = 0;
-                bloomFilter = null;
-            }
             executor.submit(new Runnable() {
                 @Override
                 public void run() {
-                    if (peer.state != Peer.State.Connected) return;
+                    if (!isCurrentPeer(peer) || peer.state != Peer.State.Connected) return;
+                    if (!connected.getAndSet(true)) sendConnectedChangeBroadcast();
                     if (refreshed == null) {
+                        log.info("Peer {} connected", peer.getPeerAddress().getHostAddress());
+                        connectFailure = 0;
+                        nextRetrySeconds = FIRST_RETRY_SECONDS;
+                        requestBloomFilterRecalculate();
                         peer.connectSucceed();
                     } else if (!peer.finishHeaderCheck(refreshed)) {
                         return;
@@ -425,6 +615,7 @@ public class PeerManager {
                         return;
                     }
                     syncWithVerifiedPeer(peer, refreshed != null);
+                    if (refreshed == null) checkMempoolPeers();
                     if (peer == refreshingStandby || downloadingPeer != null) refreshingStandby = null;
                     if (refreshed != null) {
                         for (Sha256Hash hash : peer.deferredBlockHashes()) {
@@ -540,8 +731,7 @@ public class PeerManager {
         // the external gap limit for both
         // address chains)
 
-        bloomFilter = null; // make sure the bloom filter is updated with any newly
-        // generated addresses
+        requestBloomFilterRecalculate();
         dp.sendFilterLoadMessage(bloomFilterForPeer(dp));
 
         if (getLastBlockHeight() < dp.getVersionLastBlockHeight()) {
@@ -580,6 +770,7 @@ public class PeerManager {
         }
         cancelTimeoutTimer();
         sendSyncProgress();
+        checkMempoolPeers();
     }
 
     // Keep sending blocked across failed handoffs until a standby returns a fresh proof.
@@ -593,20 +784,24 @@ public class PeerManager {
         executor.submit(new Runnable() {
             @Override
             public void run() {
-                if (reason == null || reason == Peer.DisconnectReason.Normal) {
-                    peer.connectFail();
-                } else if (reason == Peer.DisconnectReason.Timeout) {
-                    if (peer.getPeerConnectedCnt() > MAX_CONNECT_FAILURE_COUNT) {
-                        // Failed too many times, we don't want to play with it any more.
-                        abandonPeer(peer);
-                    } else {
-                        peer.connectFail();
+                if (peer.isRelayProbe()) {
+                    if (relaySearch != null && relaySearch.probe == peer) {
+                        relaySearch.probe = null;
+                        tryNextRelay();
                     }
-                } else {
-                    peer.connectError();
-                    connectFailure++;
+                    return;
                 }
-                int previousConnectedCount = connectedPeers.size();
+                if (!isCurrentPeer(peer)) return;
+                retryAfter.put(peer.getPeerAddress(), nanoTime() + TimeUnit.SECONDS.toNanos(FIRST_RETRY_SECONDS));
+                if (reason == Peer.DisconnectReason.Timeout && peer.getPeerConnectedCnt() > MAX_CONNECT_FAILURE_COUNT) {
+                    abandonPeers.add(peer);
+                }
+                if (reason == Peer.DisconnectReason.NoneProtocol) {
+                    peer.connectError();
+                } else {
+                    peer.connectFail();
+                }
+                if (peer.verifiedHeaders() == null || reason == Peer.DisconnectReason.NoneProtocol) connectFailure++;
                 connectedPeers.remove(peer);
                 boolean wasDownloading = downloadingPeer == peer;
                 boolean retryRefresh = refreshingStandby == peer;
@@ -614,8 +809,9 @@ public class PeerManager {
                 if (reselect) syncTarget = null;
                 log.info("Peer disconnected {} , remaining {} peers , reason: " + reason, peer
                         .getPeerAddress().getHostAddress(), connectedPeers.size());
-                if (previousConnectedCount > 0 && connectedPeers.size() == 0) {
-                    connected.set(false);
+                // The set also contains sockets that are still handshaking.
+                Peer alternate = bestVerifiedPeer();
+                if (alternate == null && connected.getAndSet(false)) {
                     sendConnectedChangeBroadcast();
                 }
 
@@ -626,18 +822,12 @@ public class PeerManager {
                 }
 
                 if (wasDownloading) {
-                    connected.set(false);
                     downloadingPeer.setSynchronising(false);
                     downloadingPeer = null;
                     syncStopped();
-                    if (connectFailure > MaxConnectFailure) {
-                        connectFailure = MaxConnectFailure;
-                    }
                 }
 
                 if (reselect && isRunning()) {
-                    Peer alternate = bestVerifiedPeer();
-                    if (alternate != null) connected.set(true);
                     if (retryRefresh || (wasDownloading && alternate != null
                             && peer.getVersionLastBlockHeight() > getLastBlockHeight()
                             && alternate.getVersionLastBlockHeight() < peer.getVersionLastBlockHeight())) {
@@ -647,13 +837,9 @@ public class PeerManager {
                     }
                 }
                 checkPendingRestore();
-                if (!connected.get() && connectFailure == MaxConnectFailure) {
-                    if (connectedPeers.isEmpty() && !AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
-                        AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
-                        stop();
-                    }
-                    log.info("connect failed {} times, we give up", connectFailure);
-                } else if (connectFailure < MaxConnectFailure) {
+                if (connectFailure >= MaxConnectFailure) {
+                    retryConnection();
+                } else {
                     reconnect();
                 }
             }
@@ -671,11 +857,15 @@ public class PeerManager {
         if (peers.size() > MaxPeerCount) {
             peers = peers.subList(0, MaxPeerCount);
         }
-        addRelayedPeers(peers);
+        addRelayedPeers(fromPeer, peers);
     }
 
     public void relayedTransaction(final Peer fromPeer, final Tx tx, final boolean isConfirmed) {
         relayedTransaction(fromPeer, tx, isConfirmed, null);
+    }
+
+    boolean registerTx(Tx tx, Tx.TxNotificationType type, boolean isConfirmed) {
+        return AddressManager.getInstance().registerTx(tx, type, isConfirmed);
     }
 
     void relayedTransaction(final Peer fromPeer, final Tx tx, final boolean isConfirmed, final Block filteredBlock) {
@@ -685,18 +875,18 @@ public class PeerManager {
         if (fromPeer == downloadingPeer) {
             lastRelayTime = System.currentTimeMillis();
         }
-        executor.submit(new Runnable() {
+        executor.submitRelay(new Runnable() {
             @Override
             public void run() {
+                if (!isCurrentPeer(fromPeer)) return;
                 if (filteredBlock != null) {
                     Block parent = BlockChain.getInstance().getBlock(filteredBlock.getBlockPrev());
                     if (parent == null && AbstractDb.blockProvider.getMainChainBlock(filteredBlock.getBlockHash()) == null) return;
                     if (!verifyRelayedBlocks(Collections.singletonList(filteredBlock), fromPeer)) return;
                     if (parent != null) filteredBlock.verifyDifficultyFromPreviousBlock(parent);
+                    if (!isCurrentPeer(fromPeer)) return;
                 }
-                boolean isRel = AddressManager.getInstance().registerTx(tx, Tx.TxNotificationType
-                        .txReceive, isConfirmed);
-                if (isRel) {
+                if (registerTx(tx, Tx.TxNotificationType.txReceive, isConfirmed)) {
                     boolean isAlreadyInDb = AbstractDb.txProvider.isExist(tx.getTxHash());
 
                     if (publishedTx.get(new Sha256Hash(tx.getTxHash())) == null) {
@@ -717,9 +907,7 @@ public class PeerManager {
                     }
 
                     if (!isAlreadyInDb) {
-                        bloomFilter = null; // reset the filter so a new one will be created with
-                        // the new
-                        // wallet addresses
+                        requestBloomFilterRecalculate();
 
                         for (Peer p : getConnectedPeers()) {
                             p.sendFilterLoadMessage(bloomFilterForPeer(p));
@@ -867,9 +1055,10 @@ public class PeerManager {
         if (fromPeer == downloadingPeer) {
             lastRelayTime = System.currentTimeMillis();
         }
-        executor.submit(new Runnable() {
+        executor.submitRelay(new Runnable() {
             @Override
             public void run() {
+                if (!isCurrentPeer(fromPeer)) return;
                 Block oldLastBlock = BlockChain.getInstance().getLastBlock();
                 // do not need earliest time
 //                ArrayList<Block> blocksToRelay = new ArrayList<Block>();
@@ -964,9 +1153,10 @@ public class PeerManager {
             // todo: do not check bloom filter now. may be it's useful
         }
 
-        executor.submit(new Runnable() {
+        executor.submitRelay(new Runnable() {
             @Override
             public void run() {
+                if (!isCurrentPeer(fromPeer)) return;
                 Block oldLastBlock = BlockChain.getInstance().lastBlock;
                 try {
                     if (!verifyRelayedBlocks(Collections.singletonList(block), fromPeer)) {
@@ -1038,9 +1228,10 @@ public class PeerManager {
         } else {
             return;
         }
-        executor.submit(new Runnable() {
+        executor.submitRelay(new Runnable() {
             @Override
             public void run() {
+                if (!isCurrentPeer(fromPeer)) return;
                 // todo:
                 // track the observed bloom filter false positive rate using a low pass filter to
                 // smooth out variance
@@ -1053,6 +1244,7 @@ public class PeerManager {
                     int relayedCnt = BlockChain.getInstance().relayedBlocks(blockList);
                     if (relayedCnt > 0) {
                         for (Block block : blockList) {
+                            removeConfirmedTransactions(block.getTxHashes());
                             fromPeer.recordAcceptedHeader(block);
                             finishFilteredBlock(fromPeer, block);
                         }
@@ -1104,10 +1296,11 @@ public class PeerManager {
         }
         final Tx tx = publishedTx.get(new Sha256Hash(txHash));
         if (tx != null) {
-            bloomFilter = null;
-            executor.submit(new Runnable() {
+            requestBloomFilterRecalculate();
+            executor.submitRelay(new Runnable() {
                 @Override
                 public void run() {
+                    if (!isCurrentPeer(byPeer)) return;
                     if (txRelays.get(new Sha256Hash(txHash)) == null) {
                         txRelays.put(new Sha256Hash(txHash), new HashSet<Peer>());
                     }
@@ -1123,13 +1316,13 @@ public class PeerManager {
     }
 
     public BloomFilter bloomFilterForPeer(Peer peer) {
-        if (!isRunning()) {
-            return null;
+        synchronized (bloomFilterLock) {
+            if (!isRunning()) return null;
+            BloomFilter filter = getBloomFilter();
+            filterFpRate = filter.getFalsePositiveRate(bloomFilterElementCount);
+            filterUpdateHeight = getLastBlockHeight();
+            return filter;
         }
-        BloomFilter filter = getBloomFilter();
-        filterFpRate = filter.getFalsePositiveRate(bloomFilterElementCount);
-        filterUpdateHeight = getLastBlockHeight();
-        return filter;
     }
 
     public void publishTransaction(final Tx tx) throws PublishUnsignedTxException {
@@ -1137,34 +1330,54 @@ public class PeerManager {
             throw new PublishUnsignedTxException();
         }
 
-        AddressManager.getInstance().registerTx(tx, Tx.TxNotificationType.txSend, false);
-
-        publishedTx.put(new Sha256Hash(tx.getTxHash()), tx);
+        registerTx(tx, Tx.TxNotificationType.txSend, false);
+        final Sha256Hash hash = new Sha256Hash(tx.getTxHash());
+        publishedTx.put(hash, tx);
 
         executor.submit(new Runnable() {
             @Override
             public void run() {
-//                bloomFilter = null;
-//                for (Peer p : connectedPeers) {
-//                    p.sendFilterLoadMessage(getBloomFilter());
-//                }
-                if (connectedPeers.size() > 0) {
-                    Iterator<Peer> iterator = getConnectedPeers().iterator();
-                    Sha256Hash hash = new Sha256Hash(tx.getTxHash());
-                    if (iterator.hasNext()) {
-                        iterator.next();
-                    }
-                    while (iterator.hasNext()) {
-                        iterator.next().sendInvMessageWithTxHash(hash);
+                // A new session re-announces publishedTx when its peers finish verification.
+                // A block may have confirmed this transaction while the announcement was queued.
+                if (!isRunning() || pendingPeerCleanups.get() != 0 || !publishedTx.containsKey(hash)) return;
+                List<Peer> peers = getConnectedPeers();
+                List<Peer> participants = new ArrayList<Peer>();
+                for (int i = 0; i < peers.size(); i++) {
+                    Peer peer = peers.get(i);
+                    if (peer.state != Peer.State.Connected) continue;
+                    participants.add(peer);
+                    if (i > 0) peer.sendInvMessageWithTxHash(hash);
+                }
+                if (!participants.isEmpty()) schedulePublishTimeout(hash, participants);
+            }
+        });
+    }
+
+    // New HD paths can be added while the existing peers are already filtering transactions.
+    public void refreshBloomFilterAndMempool() {
+        if (!isRunning()) return; // start() builds a fresh filter on the next connection.
+        executor.submit(new Runnable() {
+            @Override
+            public void run() {
+                requestBloomFilterRecalculate();
+                for (Peer peer : getConnectedPeers()) {
+                    if (peer.state != Peer.State.Connected) continue;
+                    BloomFilter filter = bloomFilterForPeer(peer);
+                    if (filter == null) return;
+                    try {
+                        peer.refreshBloomFilterAndMempool(filter);
+                    } catch (NotYetConnectedException e) {
+                        log.debug("Peer disconnected while updating bloom filter", e);
                     }
                 }
-                schedulePublishTxTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT, tx.getTxHash());
             }
         });
     }
 
     public void requestBloomFilterRecalculate() {
-        bloomFilter = null;
+        synchronized (bloomFilterLock) {
+            bloomFilter = null;
+        }
     }
 
     private BloomFilter getBloomFilter() {
@@ -1265,10 +1478,16 @@ public class PeerManager {
         return downloadingPeer;
     }
 
+    /** Called from a background worker when a user opens a confirmed receipt with missing inputs. */
+    public List<In> lookupWitnessInputs(Tx receipt) {
+        if (!isRunning()) return Collections.emptyList();
+        return WitnessAddressLookup.lookup(receipt, getConnectedPeers(), AbstractDb.blockProvider, AbstractDb.txProvider);
+    }
+
     public long getVerifiedSyncHeight() {
         Peer target = syncTarget;
-        if (!isRunning() || refreshingStandby != null || target == null || target.state != Peer.State.Connected
-                || target.checkingHeaders() || target.needsHeaderRefresh) return -1;
+        if (!isConnected() || refreshingStandby != null || target == null || !isCurrentPeer(target)
+                || target.state != Peer.State.Connected || target.checkingHeaders() || target.needsHeaderRefresh) return -1;
         return target.getVersionLastBlockHeight();
     }
 
@@ -1289,30 +1508,35 @@ public class PeerManager {
         private static final int TaskCapacityWaitForRoom = 2000;
         private ReentrantLock executeLock = new ReentrantLock();
         private Condition fullCondition = executeLock.newCondition();
-        private boolean isWaiting = false;
+        private volatile boolean isWaiting = false;
+        private volatile Thread worker;
 
         public PeerManagerExecutorService() {
             super(1, 1, 0L, TimeUnit.MILLISECONDS, new LinkedBlockingQueue<Runnable>());
         }
 
-        @Override
-        public void execute(Runnable command) {
-            int waiting = getQueue().size();
-            if (getQueue().size() >= TaskCapacity) {
-                isWaiting = true;
+        @Override protected void beforeExecute(Thread thread, Runnable task) {
+            super.beforeExecute(thread, task);
+            worker = thread;
+        }
+
+        // Only throttle incoming relay data. Lifecycle callbacks and tasks posted by
+        // the single worker must be able to enqueue without waiting for that worker.
+        void submitRelay(Runnable command) {
+            if (getQueue().size() >= TaskCapacity && Thread.currentThread() != worker) {
+                executeLock.lock();
                 try {
-                    log.info("PeerManagerExecutor full capacity with " + waiting + " waiting");
-                    executeLock.lockInterruptibly();
-                    fullCondition.await();
-                    log.info("PeerManagerExecutor execute again with " + getQueue().size() + " " +
-                            "waiting");
+                    while (getQueue().size() >= TaskCapacity - TaskCapacityWaitForRoom) {
+                        isWaiting = true;
+                        fullCondition.await();
+                    }
                 } catch (InterruptedException e) {
-                    e.printStackTrace();
+                    Thread.currentThread().interrupt();
                 } finally {
                     executeLock.unlock();
                 }
             }
-            super.execute(command);
+            submit(command);
         }
 
         protected void afterExecute(Runnable r, Throwable t) {
@@ -1339,13 +1563,13 @@ public class PeerManager {
                 log.error("exception in PeerManager: " + t.getMessage());
             }
             if (isWaiting && waiting < TaskCapacity - TaskCapacityWaitForRoom) {
+                executeLock.lock();
                 try {
-                    executeLock.lock();
-                    fullCondition.signal();
+                    isWaiting = false;
+                    fullCondition.signalAll();
                 } finally {
                     executeLock.unlock();
                 }
-                isWaiting = false;
             }
         }
 
@@ -1398,42 +1622,27 @@ public class PeerManager {
     }
 
 
-    private void publishTxTimeout(final byte[] txHash) {
-        executor.execute(new Runnable() {
+    private synchronized void schedulePublishTimeout(final Sha256Hash hash, final List<Peer> peers) {
+        if (!isRunning() || pendingPeerCleanups.get() != 0) return;
+        TimerTask timeout = new TimerTask() {
             @Override
             public void run() {
-                cancelPublishTxTimeoutTimer(txHash);
-                for (Peer peer : getConnectedPeers()) {
-                    peer.disconnect();
-                }
+                final TimerTask expired = this;
+                executor.submit(new Runnable() {
+                    @Override public void run() {
+                        // cancel() cannot retract a callback that is already in the executor.
+                        if (publishTimeouts.get(hash) != expired) return;
+                        publishTimeouts.remove(hash);
+                        for (Peer peer : peers) {
+                            if (isCurrentPeer(peer)) peer.disconnect();
+                        }
+                    }
+                });
             }
-        });
-    }
-
-    private void cancelPublishTxTimeoutTimer(byte[] txHash) {
-        Sha256Hash hash = new Sha256Hash(txHash);
-        if (publishTxTimeoutTimers != null && publishTxTimeoutTimers.containsKey(hash)) {
-            Timer publishTxTimeoutTimer = publishTxTimeoutTimers.get(hash);
-            publishTxTimeoutTimers.remove(hash);
-            publishTxTimeoutTimer.cancel();
-            publishTxTimeoutTimer = null;
-        }
-    }
-
-    private void schedulePublishTxTimeoutTimer(long delay, final byte[] txHash) {
-        cancelPublishTxTimeoutTimer(txHash);
-        if (publishTxTimeoutTimers == null) {
-            publishTxTimeoutTimers = new HashMap<Sha256Hash, Timer>();
-        }
-
-        Timer publishTxTimeoutTimer = new Timer();
-        publishTxTimeoutTimers.put(new Sha256Hash(txHash), publishTxTimeoutTimer);
-        publishTxTimeoutTimer.schedule(new TimerTask() {
-            @Override
-            public void run() {
-                publishTxTimeout(txHash);
-            }
-        }, delay);
+        };
+        TimerTask previous = publishTimeouts.put(hash, timeout);
+        if (previous != null) previous.cancel();
+        peerTimer.schedule(timeout, BitherjSettings.PROTOCOL_TIMEOUT);
     }
 
     private void sendSyncProgress() {
@@ -1471,6 +1680,8 @@ public class PeerManager {
     }
 
     public void onDestroy() {
+        stop();
+        peerTimer.cancel();
         instance = null;
         NioClientManager.instance().onDestroy();
     }

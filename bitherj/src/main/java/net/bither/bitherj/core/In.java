@@ -18,6 +18,7 @@ package net.bither.bitherj.core;
 
 import net.bither.bitherj.db.AbstractDb;
 import net.bither.bitherj.exception.ProtocolException;
+import net.bither.bitherj.exception.ScriptException;
 import net.bither.bitherj.message.Message;
 import net.bither.bitherj.script.Script;
 import net.bither.bitherj.script.ScriptBuilder;
@@ -153,7 +154,7 @@ public class In extends Message {
     public In(Tx tx, byte[] msg, int offset) {
         super(msg, offset);
         this.tx = tx;
-        this.txHash = tx.getTxHash();
+        // Tx.parse assigns the txid after it has read every witness and the lock time.
     }
 
     public In(Tx tx, Out out) {
@@ -255,27 +256,26 @@ public class In extends Message {
     }
 
     public Out getConnectedOut() {
-        if (connectedOut == null) {
-            Tx preTx = AbstractDb.txProvider.getTxDetailByTxHash(getPrevTxHash());
-            if (preTx == null) {
-                return null;
-            }
-            int prevOutSn = getPrevOutSn();
-            for (Out out : preTx.getOuts()) {
-                if (out.getOutSn() == prevOutSn) {
-                    connectedOut = out;
-                }
-            }
+        if (connectedOut == null && prevTxHash != null && AbstractDb.txProvider != null) {
+            connectedOut = AbstractDb.txProvider.getTxPreOut(prevTxHash, prevOutSn);
         }
         return connectedOut;
     }
 
     public String getFromAddress() {
-        if (getConnectedOut() != null) {
-            return getConnectedOut().getOutAddress();
-        } else if (this.getInSignature() != null && !this.isCoinBase()) {
-            Script script = new Script(this.getInSignature());
-            return script.getFromAddress();
+        if (isCoinBase()) return null;
+        Out prev = getConnectedOut();
+        if (prev != null && !Utils.isEmpty(prev.getOutAddress())) return prev.getOutAddress();
+        try {
+            if (prevOutScript != null && prevOutScript.length > 0) {
+                return new Script(prevOutScript).getToAddress();
+            }
+            if (inSignature != null && inSignature.length > 0) {
+                return new Script(inSignature).getFromAddress();
+            }
+        } catch (ScriptException e) {
+            // An unsupported input must not hide other inputs that can be identified.
+            return null;
         }
         return null;
     }

@@ -126,7 +126,7 @@ public abstract class AbstractPeerProvider extends AbstractProvider implements I
     }
 
     public List<Peer> getPeersWithLimit(int limit) {
-        String sql = "select * from peers order by peer_address limit ?";
+        String sql = "select * from peers order by random() limit ?";
         final List<Peer> peerItemList = new ArrayList<Peer>();
         this.execQueryLoop(sql, new String[]{Integer.toString(limit)}, new Function<ICursor, Void>() {
             @Nullable

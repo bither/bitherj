@@ -13,8 +13,10 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.List;
 
+import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 
 /**
@@ -174,9 +176,9 @@ public class MnemonicCodeTest {
             byte[] seed = MnemonicCode.toSeed(code, "TREZOR");
             byte[] entropy = mc.toEntropy(split(vecCode));
 
-            assertEquals(vecData, Utils.bytesToHexString(entropy));
+            assertArrayEquals(Utils.hexStringToByteArray(vecData), entropy);
             assertEquals(vecCode, Joiner.on(' ').join(code));
-            assertEquals(vecSeed, Utils.bytesToHexString(seed));
+            assertArrayEquals(Utils.hexStringToByteArray(vecSeed), seed);
         }
     }
 
@@ -231,12 +233,14 @@ public class MnemonicCodeTest {
         }
 
         @Override
-        protected InputStream openWordList() throws IOException {
+        protected HashMap<MnemonicWordList, InputStream> openWordList() throws IOException {
             InputStream stream = MnemonicCode.class.getResourceAsStream(WordListPath);
             if (stream == null) {
                 throw new FileNotFoundException(WordListPath);
             }
-            return stream;
+            HashMap<MnemonicWordList, InputStream> streams = new HashMap<>();
+            streams.put(MnemonicWordList.English, stream);
+            return streams;
         }
     }
 }

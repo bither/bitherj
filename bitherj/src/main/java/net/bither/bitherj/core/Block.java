@@ -52,6 +52,8 @@ public class Block extends Message {
      * avoid somebody creating a titanically huge but valid block and forcing everyone to download/store it forever.
      */
     public static final int MAX_BLOCK_SIZE = 1 * 1000 * 1000;
+    public static final int MAX_BLOCK_WEIGHT = 4 * MAX_BLOCK_SIZE;
+    private static final byte[] WITNESS_COMMITMENT_HEADER = Utils.hexStringToByteArray("6a24aa21a9ed");
     /**
      * A "sigop" is a signature verification operation. Because they're expensive we also impose a separate limit on
      * the number in a block to prevent somebody mining a huge block that has way more sigops than normal, so is very
@@ -78,6 +80,7 @@ public class Block extends Message {
 
     private List<byte[]> txHashes;
     private List<Tx> transactions;
+    private transient List<byte[]> witnessHashes;
 
     public Block() {
 
@@ -495,7 +498,7 @@ public class Block extends Message {
     }
 
     private void checkMerkleRoot() throws VerificationException {
-        byte[] calculatedRoot = calculateMerkleRoot();
+        byte[] calculatedRoot = calculateMerkleRoot(false);
         if (!Arrays.equals(calculatedRoot, blockRoot)) {
             log.error("Merkle tree did not verify");
             throw new VerificationException("Merkle hashes do not match: "
@@ -504,12 +507,33 @@ public class Block extends Message {
         }
     }
 
-    private byte[] calculateMerkleRoot() {
-        List<byte[]> tree = buildMerkleTree();
-        return tree.get(tree.size() - 1);
+    // The txid tree authenticates the coinbase. Its BIP141 commitment authenticates the witnesses.
+    void verifyWitnessCommitment() throws VerificationException {
+        if (transactions == null || transactions.isEmpty() || witnessHashes == null) {
+            throw new VerificationException("Missing witness block transactions");
+        }
+        checkTransactions();
+        checkMerkleRoot();
+        Tx coinbase = transactions.get(0);
+        byte[] reserved = coinbase.getIns().get(0).getWitness();
+        if (reserved == null || reserved.length != 32) {
+            throw new VerificationException("Missing coinbase witness reserved value");
+        }
+        byte[] root = calculateMerkleRoot(true);
+        byte[] expected = doubleDigestTwoBuffers(root, 0, 32, reserved, 0, 32);
+        // If several outputs match, BIP141 uses the one with the highest index.
+        for (int i = coinbase.getOuts().size() - 1; i >= 0; i--) {
+            byte[] script = coinbase.getOuts().get(i).getOutScript();
+            if (script.length < 38 || !Arrays.equals(WITNESS_COMMITMENT_HEADER, Arrays.copyOf(script, 6))) {
+                continue;
+            }
+            if (Arrays.equals(expected, Arrays.copyOfRange(script, 6, 38))) return;
+            break;
+        }
+        throw new VerificationException("Invalid witness commitment");
     }
 
-    private List<byte[]> buildMerkleTree() {
+    private byte[] calculateMerkleRoot(boolean witness) {
         // The Merkle root is based on a tree of hashes calculated from the transactions:
         //
         //     root
@@ -542,8 +566,10 @@ public class Block extends Message {
         // t1 t2 t3 t4 t5 t5
         ArrayList<byte[]> tree = new ArrayList<byte[]>();
         // Start by adding all the hashes of the transactions as leaves of the tree.
-        for (Tx t : transactions) {
-            tree.add(t.getTxHash());
+        if (witness) {
+            tree.addAll(witnessHashes);
+        } else {
+            for (Tx t : transactions) tree.add(t.getTxHash());
         }
         int levelOffset = 0; // Offset in the list where the currently processed level starts.
         // Step through each level, stopping when we reach the root (levelSize == 1).
@@ -560,7 +586,7 @@ public class Block extends Message {
             // Move to the next level.
             levelOffset += levelSize;
         }
-        return tree;
+        return tree.get(tree.size() - 1);
     }
 
     private void checkTransactions() throws VerificationException {
@@ -630,17 +656,31 @@ public class Block extends Message {
             return;
         }
 
-        int numTransactions = (int) readVarInt();
+        long count = readVarInt();
+        if (count < 0 || count > MAX_BLOCK_SIZE / 60 || count > (bytes.length - cursor) / 60) {
+            throw new ProtocolException("Invalid block transaction count");
+        }
+        int numTransactions = (int) count;
         optimalEncodingMessageSize += VarInt.sizeOf(numTransactions);
         transactions = new ArrayList<Tx>(numTransactions);
+        witnessHashes = new ArrayList<byte[]>(numTransactions);
+        int strippedSize = cursor - offset;
         for (int i = 0; i < numTransactions; i++) {
             Tx tx = new Tx(bytes, cursor, UNKNOWN_LENGTH);
+            strippedSize += tx.getStrippedSize();
+            if (3L * strippedSize + (cursor - offset) + tx.getMessageSize() > MAX_BLOCK_WEIGHT) {
+                throw new ProtocolException("Block exceeds maximum weight");
+            }
+            // Hash the original bytes before discarding witness data. Coinbase has a zero wtxid.
+            witnessHashes.add(i == 0 ? new byte[32] : tx.isSegwitTx()
+                    ? doubleDigest(bytes, cursor, tx.getMessageSize()) : tx.getTxHash());
             // Label the transaction as coming from the P2P network, so code that cares where we first saw it knows.
             tx.setSource(Tx.SourceType.network.getValue());
             transactions.add(tx);
             cursor += tx.getMessageSize();
             optimalEncodingMessageSize += tx.getOptimalEncodingMessageSize();
         }
+        if (cursor != bytes.length) throw new ProtocolException("Trailing block data");
         // No need to set length here. If length was not provided then it should be set at the end of parseLight().
         // If this is a genuine lazy parse then length must have been provided to the constructor.
         transactionsParsed = true;

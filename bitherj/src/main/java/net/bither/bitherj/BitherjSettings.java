@@ -31,7 +31,7 @@ public class BitherjSettings {
     public static final int BITHER_ENTERPRISE_NETWORK_SOCKET = 8328;
     public static final int BITHER_DAEMON_NETWORK_SOCKET = 8327;
 
-    public static final int PROTOCOL_VERSION = 70001;
+    public static final int PROTOCOL_VERSION = 70013; // BIP133 feefilter
     public static final int MIN_PROTO_VERSION = 70001;
 
     public static final int MAX_TX_SIZE = 100000;

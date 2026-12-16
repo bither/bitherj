@@ -18,6 +18,7 @@ package net.bither.bitherj.message;
 
 
 import net.bither.bitherj.BitherjSettings;
+import net.bither.bitherj.core.Block;
 import net.bither.bitherj.core.BloomFilter;
 import net.bither.bitherj.core.Tx;
 import net.bither.bitherj.exception.ProtocolException;
@@ -59,6 +60,7 @@ public class BitcoinSerializer {
 
     static {
         names.put(VersionMessage.class, "version");
+        names.put(FeeFilterMessage.class, "feefilter");
         names.put(InventoryMessage.class, "inv");
         names.put(BlockMessage.class, "block");
         names.put(GetDataMessage.class, "getdata");
@@ -172,7 +174,7 @@ public class BitcoinSerializer {
                     " vs " + bytesToHexString(header.checksum));
         }
 
-        if (log.isDebugEnabled()) {
+        if (log.isDebugEnabled() && !"block".equals(header.command)) {
             log.debug("Received {} byte '{}' message: {}", header.size, header.command,
                     Utils.bytesToHexString(payloadBytes));
         }
@@ -180,7 +182,7 @@ public class BitcoinSerializer {
         try {
             return makeMessage(header.command, header.size, payloadBytes, hash, header.checksum);
         } catch (Exception e) {
-            throw new ProtocolException("Error deserializing message " + Utils.bytesToHexString(payloadBytes) + "\n", e);
+            throw new ProtocolException("Error deserializing " + header.command + " message", e);
         }
     }
 
@@ -189,6 +191,8 @@ public class BitcoinSerializer {
         Message message;
         if (command.equals("version")) {
             return new VersionMessage(payloadBytes);
+        } else if (command.equals("feefilter")) {
+            return new FeeFilterMessage(payloadBytes);
         } else if (command.equals("inv")) {
             message = new InventoryMessage(payloadBytes, length);
         } else if (command.equals("block")) {
@@ -291,8 +295,8 @@ public class BitcoinSerializer {
             size = (int) readUint32(header, cursor);
             cursor += 4;
 
-            if (size > Message.MAX_SIZE)
-                throw new ProtocolException("Message size too large: " + size);
+            if (size < 0 || size > Message.MAX_SIZE || ("block".equals(command) && size > Block.MAX_BLOCK_WEIGHT))
+                throw new ProtocolException("Invalid message size: " + size);
 
             // Old clients don't send the checksum.
             checksum = new byte[4];

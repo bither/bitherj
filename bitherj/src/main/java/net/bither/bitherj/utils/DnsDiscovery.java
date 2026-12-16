@@ -64,6 +64,13 @@ public class DnsDiscovery {
         return getPeers(hostNames, BitherjSettings.port, timeoutValue, timeoutUnit);
     }
 
+    public Peer[] getBloomPeers(long timeoutValue, TimeUnit timeoutUnit) {
+        // Service-filtered seeds use the hex mask NODE_NETWORK | NODE_BLOOM.
+        String[] names = new String[hostNames.length];
+        for (int i = 0; i < names.length; i++) names[i] = "x5." + hostNames[i];
+        return getPeers(names, BitherjSettings.port, timeoutValue, timeoutUnit);
+    }
+
     public Peer[] getPeers(String hostName, int port, long timeoutValue, TimeUnit timeoutUnit) {
         return getPeers(new String[]{hostName}, port, timeoutValue, timeoutUnit);
     }

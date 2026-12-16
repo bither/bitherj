@@ -154,9 +154,18 @@ public abstract class AbstractBlockProvider extends AbstractProvider implements 
     }
 
     public Block getMainChainBlock(byte[] blockHash) {
+        return mainChainBlock("block_hash=?", Base58.encode(blockHash));
+    }
+
+    @Override
+    public Block getMainChainBlockByHeight(int height) {
+        return mainChainBlock("block_no=?", Integer.toString(height));
+    }
+
+    private Block mainChainBlock(String condition, String value) {
         final Block[] item = {null};
-        String sql = "select * from blocks where block_hash=? and is_main=1";
-        this.execQueryOneRecord(sql, new String[]{Base58.encode(blockHash)}, new Function<ICursor, Void>() {
+        String sql = "select * from blocks where " + condition + " and is_main=1";
+        this.execQueryOneRecord(sql, new String[]{value}, new Function<ICursor, Void>() {
             @Nullable
             @Override
             public Void apply(@Nullable ICursor c) {

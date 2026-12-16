@@ -19,6 +19,7 @@ package net.bither.bitherj.message;
 import net.bither.bitherj.core.Block;
 import net.bither.bitherj.core.Tx;
 import net.bither.bitherj.exception.ProtocolException;
+import net.bither.bitherj.utils.Utils;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -68,12 +69,22 @@ public class BlockMessage extends Message {
     public static final long EASIEST_DIFFICULTY_TARGET = 0x207fFFFFL;
 
     protected Block block;
+    private transient byte[] payload;
 
     public void setBlock(Block block) {
+        payload = null;
         this.block = block;
     }
 
+    public byte[] getBlockHash() {
+        return payload == null ? block.getBlockHash() : Utils.doubleDigest(payload, 0, HEADER_SIZE);
+    }
+
     public Block getBlock() {
+        if (block == null) {
+            // Full witness blocks are decoded on the requesting worker, off the socket thread.
+            block = new Block(payload);
+        }
         return this.block;
     }
 
@@ -130,8 +141,7 @@ public class BlockMessage extends Message {
      * Constructs a block object from the Bitcoin wire format.
      */
     public BlockMessage(byte[] payloadBytes) throws ProtocolException {
-        super(payloadBytes, 0, payloadBytes.length);
-        block = new Block(payloadBytes);
+        this(payloadBytes, payloadBytes.length);
     }
 
     /**
@@ -145,7 +155,10 @@ public class BlockMessage extends Message {
     public BlockMessage(byte[] payloadBytes, int length)
             throws ProtocolException {
         super(payloadBytes, 0, length);
-        block = new Block(payloadBytes, length);
+        if (length != payloadBytes.length || length < HEADER_SIZE || length > Block.MAX_BLOCK_WEIGHT) {
+            throw new ProtocolException("Invalid block message length");
+        }
+        payload = payloadBytes;
     }
 
     /**
@@ -184,12 +197,13 @@ public class BlockMessage extends Message {
      * @throws java.io.IOException
      */
     public byte[] bitcoinSerialize() {
-        return block.bitcoinSerialize();
+        return payload == null ? block.bitcoinSerialize() : payload.clone();
     }
 
     @Override
     public void bitcoinSerializeToStream(OutputStream stream) throws IOException {
-        block.bitcoinSerializeToStream(stream);
+        if (payload == null) block.bitcoinSerializeToStream(stream);
+        else stream.write(payload);
     }
 
     /**
@@ -202,6 +216,7 @@ public class BlockMessage extends Message {
      * Returns a copy of the block, but without any transactions.
      */
     public BlockMessage cloneAsHeader() {
+        getBlock();
         BlockMessage blockMessage = new BlockMessage();
         Block block = new Block();
         block.setBlockNo(this.block.getBlockNo());
@@ -223,6 +238,6 @@ public class BlockMessage extends Message {
      */
     @Override
     public String toString() {
-        return block.toString();
+        return getBlock().toString();
     }
 }

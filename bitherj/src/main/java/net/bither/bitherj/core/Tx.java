@@ -240,6 +240,11 @@ public class Tx extends Message implements Comparable<Tx> {
 //    public int length;
 
     private transient int optimalEncodingMessageSize;
+    private transient int strippedSize;
+
+    int getStrippedSize() {
+        return strippedSize;
+    }
 
     public Coin getCoin() {
         return coin;
@@ -482,28 +487,8 @@ public class Tx extends Message implements Comparable<Tx> {
     }
 
     public String getFromAddress() {
-        if (isCoinBase()) {
-            return null;
-        }
-        if (getIns() != null && getIns().size() > 0) {
-            In in = getIns().get(0);
-            String address = in.getFromAddress();
-            if (address != null) {
-                return address;
-            } else {
-                Tx preTx = AbstractDb.txProvider.getTxDetailByTxHash(in.getPrevTxHash());
-                if (preTx == null) {
-                    return null;
-                }
-                for (Out out : preTx.getOuts()) {
-                    if (out.getOutSn() == in.getPrevOutSn()) {
-                        return out.getOutAddress();
-                    }
-                }
-                return null;
-            }
-        }
-        return null;
+        if (getIns() == null || getIns().isEmpty() || isCoinBase()) return null;
+        return getIns().get(0).getFromAddress();
     }
 
     public long amountSentToAddress(String address) {
@@ -546,89 +531,24 @@ public class Tx extends Message implements Comparable<Tx> {
         return new Date((long) getTxTime() * 1000);
     }
 
-    protected static int calcLength(byte[] buf, int offset) {
-        VarInt varint;
-        // jump past version (uint32)
-        int cursor = offset + 4;
-
-        int i;
-        long scriptLen;
-
-        varint = new VarInt(buf, cursor);
-        long txInCount = varint.value;
-        cursor += varint.getOriginalSizeInBytes();
-
-        for (i = 0;
-             i < txInCount;
-             i++) {
-            // 36 = length of previous_outpoint
-            cursor += 36;
-            varint = new VarInt(buf, cursor);
-            scriptLen = varint.value;
-            // 4 = length of sequence field (unint32)
-            cursor += scriptLen + 4 + varint.getOriginalSizeInBytes();
-        }
-
-        varint = new VarInt(buf, cursor);
-        long txOutCount = varint.value;
-        cursor += varint.getOriginalSizeInBytes();
-
-        for (i = 0;
-             i < txOutCount;
-             i++) {
-            // 8 = length of tx value field (uint64)
-            cursor += 8;
-            varint = new VarInt(buf, cursor);
-            scriptLen = varint.value;
-            cursor += scriptLen + varint.getOriginalSizeInBytes();
-        }
-        // 4 = length of lock_time field (uint32)
-        return cursor - offset + 4;
-    }
-
     protected void parse() throws ProtocolException {
-        //skip this if the length has been provided i.e. the tx is not part of a block
-        if (length == UNKNOWN_LENGTH) {
-            //If length hasn't been provided this tx is probably contained within a block.
-            //In parseRetain mode the block needs to know how long the transaction is
-            //unfortunately this requires a fairly deep (though not total) parse.
-            //This is due to the fact that transactions in the block's list do not include a
-            //size header and inputs/outputs are also variable length due the contained
-            //script so each must be instantiated so the scriptlength varint can be read
-            //to calculate total length of the transaction.
-            //We will still persist will this semi-light parsing because getting the lengths
-            //of the various components gains us the ability to cache the backing bytearrays
-            //so that only those subcomponents that have changed will need to be reserialized.
-
-            //parse();
-            //parsed = true;
-            length = calcLength(bytes, offset);
-            cursor = offset + length;
-        }
-
+        // In a full block the next transaction begins immediately after this one's lock time.
         cursor = offset;
-
-        int verSize = 4;
-        byte[] verB = new byte[verSize];
-        System.arraycopy(bytes, cursor, verB, 0, verSize);
         txVer = readUint32();
-        optimalEncodingMessageSize = verSize;
-        // First come the inputs.
+        optimalEncodingMessageSize = 4;
+        int inputsStart = cursor;
         long numInputs = readVarInt();
         optimalEncodingMessageSize += VarInt.sizeOf(numInputs);
-        boolean isWitness = false;
-        if (numInputs == 0) {
-            if (readVarInt() == 1) {
-                isWitness = true;
-                optimalEncodingMessageSize += 1;
-                numInputs = readVarInt();
-                optimalEncodingMessageSize += VarInt.sizeOf(numInputs);
-            }
+        if (numInputs == TX_MARKER) {
+            if (readVarInt() != TX_FLAG) throw new ProtocolException("Invalid transaction flag");
+            isSegwitTx = true;
+            inputsStart = cursor;
+            numInputs = readVarInt();
+            optimalEncodingMessageSize += 1 + VarInt.sizeOf(numInputs);
         }
-        int numInputsSize = VarInt.sizeOf(numInputs);
-        byte[] numInputsB = new byte[numInputsSize];
-        System.arraycopy(bytes, cursor - numInputsSize, numInputsB, 0, numInputsSize);
-        int insBeginIndex = cursor;
+        if (numInputs <= 0 || numInputs > (bytes.length - cursor) / 41) {
+            throw new ProtocolException("Invalid transaction input count");
+        }
         this.ins = new ArrayList<In>((int) numInputs);
         for (int i = 0;
              i < numInputs;
@@ -643,6 +563,9 @@ public class Tx extends Message implements Comparable<Tx> {
         }
         // Now the outputs
         long numOutputs = readVarInt();
+        if (numOutputs < 0 || numOutputs > (bytes.length - cursor) / 9) {
+            throw new ProtocolException("Invalid transaction output count");
+        }
         optimalEncodingMessageSize += VarInt.sizeOf(numOutputs);
         this.outs = new ArrayList<Out>((int) numOutputs);
         for (int i = 0;
@@ -655,69 +578,63 @@ public class Tx extends Message implements Comparable<Tx> {
             optimalEncodingMessageSize += 8 + VarInt.sizeOf(scriptLen) + scriptLen;
             cursor += scriptLen;
         }
-        int insAndOutsSize = cursor - insBeginIndex;
-        byte[] insAndOutsB = new byte[insAndOutsSize];
-        System.arraycopy(bytes, cursor - insAndOutsSize, insAndOutsB, 0, insAndOutsSize);
-
-        int witnessIndex = cursor;
-
-        int txLockTimeSize = 4;
-        cursor = bytes.length - txLockTimeSize;
-        byte[] txLockTimeB = new byte[txLockTimeSize];
-        System.arraycopy(bytes, cursor, txLockTimeB, 0, txLockTimeSize);
-        byte[] b = new byte[verSize + numInputsSize + insAndOutsSize + txLockTimeSize];
-        System.arraycopy(verB, 0, b, 0, verSize);
-        System.arraycopy(numInputsB, 0, b, verSize, numInputsSize);
-        System.arraycopy(insAndOutsB, 0, b, verSize + numInputsSize, insAndOutsSize);
-        System.arraycopy(txLockTimeB, 0, b, verSize + numInputsSize + insAndOutsSize, txLockTimeSize);
-        txHash = doubleDigest(b);
-
-        if (isWitness) {
-            cursor = witnessIndex;
-        }
-
-        for (In in: ins) {
-            in.setTxHash(txHash);
-            if (isWitness) {
-                long pref = readVarIntNoChangeCursor();
-                if (pref == 0) {
-                    readVarInt();
-                    optimalEncodingMessageSize += 1;
-                    continue;
-                }
-                if (pref == 2) {
-                    readVarInt();
-                    optimalEncodingMessageSize += 1;
-                    int signatureLen = (int) readVarInt();
-                    readBytes(signatureLen);
-                    optimalEncodingMessageSize += VarInt.sizeOf(signatureLen) + signatureLen;
-                    int pubkeyLen = (int) readVarInt();
-                    byte[] pubkeyB = readBytes(pubkeyLen);
-                    optimalEncodingMessageSize += VarInt.sizeOf(pubkeyLen) + pubkeyLen;
-                    if (in.getInSignature() == null || in.getInSignature().length == 0) {
-                        byte[] pubkeyHash = Utils.sha256hash160(pubkeyB);
-                        try {
-                            byte[] inSignature = new ScriptBuilder()
-                                    .smallNum(0)
-                                    .data(pubkeyHash)
-                                    .build().getProgram();
-                            in.setInSignature(inSignature);
-                        } catch (Exception ex) {
-                            ex.printStackTrace();
-                        }
-                    }
-                    if (!isSegwitTx) {
-                        isSegwitTx = true;
-                    }
-                }
+        int inputsAndOutputsSize = cursor - inputsStart;
+        strippedSize = 4 + inputsAndOutputsSize + 4;
+        if (isSegwitTx) {
+            for (In in : ins) {
+                readInputWitness(in);
             }
         }
-        for (Out out: outs) {
+        txLockTime = readUint32();
+        optimalEncodingMessageSize += 4;
+        length = cursor - offset;
+
+        // The inventory and the block merkle tree identify a tx without its witness.
+        if (isSegwitTx) {
+            byte[] stripped = new byte[strippedSize];
+            System.arraycopy(bytes, offset, stripped, 0, 4);
+            System.arraycopy(bytes, inputsStart, stripped, 4, inputsAndOutputsSize);
+            System.arraycopy(bytes, cursor - 4, stripped, 4 + inputsAndOutputsSize, 4);
+            txHash = doubleDigest(stripped);
+        } else {
+            txHash = doubleDigest(bytes, offset, length);
+        }
+        for (In in : ins) {
+            in.setTxHash(txHash);
+        }
+        for (Out out : outs) {
             out.setTxHash(txHash);
         }
-        this.txLockTime = readUint32();
-        optimalEncodingMessageSize += 4;
-        this.length = cursor - offset;
+    }
+
+    private void readInputWitness(In in) throws ProtocolException {
+        long count = readVarInt();
+        // Each item needs at least a length byte, followed by the transaction lock time.
+        if (count < 0 || count > bytes.length - cursor - 4) {
+            throw new ProtocolException("Invalid witness item count");
+        }
+        optimalEncodingMessageSize += VarInt.sizeOf(count);
+        for (int i = 0; i < count; i++) {
+            long size = readVarInt();
+            if (size < 0 || size > bytes.length - cursor - 4) {
+                throw new ProtocolException("Invalid witness item length");
+            }
+            optimalEncodingMessageSize += VarInt.sizeOf(size) + size;
+            if (count == 1 && size == 32 && in.isCoinBase()) {
+                in.setWitness(readBytes(32)); // BIP141 witness reserved value
+            } else if (count == 2 && i == 1 && (size == 33 || size == 65)
+                    && (in.getInSignature() == null || in.getInSignature().length == 0)) {
+                byte[] pub = readBytes((int) size);
+                if (ECKey.isPubKeyCanonical(pub)) {
+                    byte[] program = new ScriptBuilder().smallNum(0)
+                            .data(Utils.sha256hash160(pub)).build().getProgram();
+                    in.setPrevOutScript(program);
+                    in.setInSignature(program);
+                }
+            } else {
+                cursor += (int) size;
+            }
+        }
     }
 
     public boolean isSegwitTx() {
@@ -2049,25 +1966,12 @@ public class Tx extends Message implements Comparable<Tx> {
     }
 
     public List<String> getInAddresses() {
-        boolean canParseFromScript = true;
-        List<String> fromAddress = new ArrayList<String>();
+        List<String> addresses = new ArrayList<String>();
         for (In in : getIns()) {
             String address = in.getFromAddress();
-            if (address != null) {
-                fromAddress.add(address);
-            } else {
-                canParseFromScript = false;
-                break;
-            }
-        }
-        List<String> addresses;
-        if (canParseFromScript) {
-            addresses = fromAddress;
-        } else {
-            addresses = AbstractDb.txProvider.getInAddresses(Tx.this);
+            if (!Utils.isEmpty(address)) addresses.add(address);
         }
         return addresses;
-
     }
 
     public int getConfirmationCount() {

@@ -17,6 +17,7 @@
 package net.bither.bitherj.core;
 
 import com.google.common.util.concurrent.Service;
+import com.google.common.util.concurrent.SettableFuture;
 
 import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.db.AbstractDb;
@@ -25,6 +26,7 @@ import net.bither.bitherj.exception.ScriptException;
 import net.bither.bitherj.exception.VerificationException;
 import net.bither.bitherj.message.AlertMessage;
 import net.bither.bitherj.message.BlockMessage;
+import net.bither.bitherj.message.FeeFilterMessage;
 import net.bither.bitherj.message.FilteredBlockMessage;
 import net.bither.bitherj.message.GetAddrMessage;
 import net.bither.bitherj.message.GetBlocksMessage;
@@ -63,6 +65,9 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 
 public class Peer extends PeerSocketHandler {
     private static final int MAX_GETDATA_HASHES = 50000;
@@ -124,8 +129,13 @@ public class Peer extends PeerSocketHandler {
     private final HashMap<Sha256Hash, HashSet<Tx>> needToRequestDependencyDict;
     private final ArrayList<Sha256Hash> invBlockHashes;
     private Block currentFilteredBlock;
+    private byte[] witnessBlockHash;
+    private SettableFuture<BlockMessage> witnessBlock;
     private VersionMessage versionMessage;
-    private boolean bloomFilterSent;
+    private volatile boolean bloomFilterSent;
+    private volatile long feeFilter = -1;
+    private volatile boolean relayProbe;
+    private boolean customPeer;
 
     private int unrelatedTxRelayCount;
     private volatile boolean synchronising;
@@ -169,6 +179,7 @@ public class Peer extends PeerSocketHandler {
         } else {
             log.info("peer[{}:{}] call connect", this.peerAddress.getHostAddress(), this.peerPort);
             sentVerAck = gotVerAck = false;
+            feeFilter = -1;
             verifiedHeaders = null;
             probeBase = null;
             probeLocators = null;
@@ -184,6 +195,9 @@ public class Peer extends PeerSocketHandler {
             setTimeoutEnabled(true);
             setSocketTimeout(TimeOutDelay);
             bloomFilterSent = false;
+            synchronized (knownTxHashes) {
+                knownTxHashes.clear();
+            }
             try {
                 NioClientManager.instance().openConnection(new InetSocketAddress(getPeerAddress(),
                         peerPort), this);
@@ -200,6 +214,7 @@ public class Peer extends PeerSocketHandler {
             log.info("peer[{}:{}] call disconnect", this.peerAddress.getHostAddress(), this
                     .peerPort);
             state = State.Disconnected;
+            cancelWitnessBlock();
             close();
         }
     }
@@ -209,14 +224,30 @@ public class Peer extends PeerSocketHandler {
         if (m == null || state == State.Disconnected) {
             return;
         }
+        // Core may send feefilter while the initial header proof is still pending.
+        if (m instanceof FeeFilterMessage) {
+            if (!sentVerAck || version < FeeFilterMessage.MIN_PROTOCOL_VERSION) return;
+            boolean wasHigh = highFeeFilter();
+            feeFilter = ((FeeFilterMessage) m).getFeeRate();
+            if (relayProbe) {
+                if (gotVerAck) checkRelayProbe();
+            } else if (state == State.Connected && !wasHigh && highFeeFilter()) {
+                PeerManager.instance().checkMempoolPeers();
+            }
+            return;
+        }
         if (m instanceof HeadersMessage && pendingHeaders != null) {
             if (!headersSubmitted) {
                 acceptMainnetHeaders(((HeadersMessage) m).getBlockHeaders());
             }
             return;
         }
-        if (state == State.Connecting && !(m instanceof VersionMessage) &&
+        if ((state == State.Connecting || relayProbe) && !(m instanceof VersionMessage) &&
                 !(m instanceof VersionAck) && !(m instanceof PingMessage)) {
+            return;
+        }
+        if (m instanceof BlockMessage) {
+            processBlock((BlockMessage) m);
             return;
         }
         if (currentFilteredBlock != null && !(m instanceof Tx)) {
@@ -233,8 +264,6 @@ public class Peer extends PeerSocketHandler {
             processNotFoundMessage((NotFoundMessage) m);
         } else if (m instanceof InventoryMessage) {
             processInv((InventoryMessage) m);
-        } else if (m instanceof BlockMessage) {
-            processBlock((BlockMessage) m);
         } else if (m instanceof FilteredBlockMessage) {
             startFilteredBlock((FilteredBlockMessage) m);
         } else if (m instanceof Tx) {
@@ -254,7 +283,11 @@ public class Peer extends PeerSocketHandler {
                 throw new ProtocolException("got more than one version ack");
             }
             gotVerAck = true;
-            requestHeaderCheck();
+            if (relayProbe) {
+                checkRelayProbe();
+            } else {
+                requestHeaderCheck();
+            }
         } else if (m instanceof PingMessage) {
             if (((PingMessage) m).hasNonce()) {
                 sendMessage(new PongMessage(((PingMessage) m).getNonce()));
@@ -264,6 +297,43 @@ public class Peer extends PeerSocketHandler {
         } else if (m instanceof RejectMessage) {
             processReject((RejectMessage) m);
         }
+    }
+
+    void setRelayProbe(boolean probe) {
+        relayProbe = probe;
+    }
+
+    boolean isRelayProbe() {
+        return relayProbe;
+    }
+
+    void setCustomPeer() {
+        customPeer = true;
+    }
+
+    // A peer's incoming fee preference is a hint only. Never filter wallet transactions by it.
+    boolean highFeeFilter() {
+        return feeFilter >= 1000;
+    }
+
+    boolean lowFeeFilter() {
+        return feeFilter >= 0 && feeFilter < 1000;
+    }
+
+    private void checkRelayProbe() {
+        if (highFeeFilter()) {
+            disconnect();
+        } else if (lowFeeFilter()) {
+            if (state == State.Connecting && !checkingHeaders()) requestHeaderCheck();
+        } else {
+            // Enable relay without disclosing any wallet data while waiting for BIP133.
+            sendMessage(new BloomFilter(1, 0.001, 0, BloomFilter.BloomUpdate.UPDATE_NONE));
+        }
+    }
+
+    synchronized boolean idleForReplacement() {
+        return state == State.Connected && !synchronising && !checkingHeaders() &&
+                !needsHeaderRefresh && requestedBlocks.isEmpty() && witnessBlock == null;
     }
 
     private void processNotFoundMessage(NotFoundMessage m) {
@@ -280,9 +350,19 @@ public class Peer extends PeerSocketHandler {
         log.info("peer[{}:{}] receive {} notfound item ", this.peerAddress.getHostAddress(),
                 this.peerPort, m.getItems().size());
         for (InventoryItem item : m.getItems()) {
-            if (item.type == InventoryItem.Type.Transaction && item.hash != null && item.hash
-                    .length > 0) {
-                checkDependencyWithNotFoundMsg(new Sha256Hash(item.hash));
+            if (item.type == InventoryItem.Type.WitnessBlock) {
+                synchronized (this) {
+                    if (Arrays.equals(witnessBlockHash, item.hash)) cancelWitnessBlock();
+                }
+                continue;
+            }
+            if ((item.type == InventoryItem.Type.Transaction || item.type == InventoryItem.Type.WitnessTransaction)
+                    && item.hash != null && item.hash.length > 0) {
+                Sha256Hash hash = new Sha256Hash(item.hash);
+                synchronized (knownTxHashes) {
+                    knownTxHashes.remove(hash);
+                }
+                checkDependencyWithNotFoundMsg(hash);
             } else if ((item.type == InventoryItem.Type.Block || item.type == InventoryItem.Type.FilteredBlock
                     || item.type == InventoryItem.Type.WitnessFilteredBlock) && finishedBlockRequest(new Sha256Hash(item.hash))) {
                 currentBlockHashes.remove(new Sha256Hash(item.hash));
@@ -420,6 +500,7 @@ public class Peer extends PeerSocketHandler {
             }
             switch (type) {
                 case Transaction:
+                case WitnessTransaction:
                     Sha256Hash big = new Sha256Hash(hash);
                     if (!txHashSha256Hashs.contains(big)) {
                         txHashSha256Hashs.add(big);
@@ -449,8 +530,10 @@ public class Peer extends PeerSocketHandler {
 
         invBlockHashes.addAll(blockHashSha256Hashs);
 
-        txHashSha256Hashs.removeAll(knownTxHashes);
-        knownTxHashes.addAll(txHashSha256Hashs);
+        synchronized (knownTxHashes) {
+            txHashSha256Hashs.removeAll(knownTxHashes);
+            knownTxHashes.addAll(txHashSha256Hashs);
+        }
 
         sendGetBlocksDataNextPiece(txHashSha256Hashs);
 
@@ -507,10 +590,36 @@ public class Peer extends PeerSocketHandler {
         }
     }
 
-    private void processBlock(BlockMessage m) {
-        // we don't need to process block message after we send our awesome bloom filters.
-        log.info("peer[{}:{}] receive block {}", this.peerAddress.getHostAddress(),
-                this.peerPort, Utils.hashToString(m.getBlock().getBlockHash()));
+    // Called only on the address lookup worker. This request never participates in SPV sync.
+    BlockMessage requestWitnessBlock(byte[] hash) throws InterruptedException, ExecutionException, TimeoutException {
+        SettableFuture<BlockMessage> result = SettableFuture.create();
+        synchronized (this) {
+            if (state != State.Connected || versionMessage == null || !versionMessage.isWitnessSupported()
+                    || checkingHeaders() || needsHeaderRefresh || synchronising || witnessBlock != null) return null;
+            witnessBlockHash = hash.clone();
+            witnessBlock = result;
+        }
+        try {
+            GetDataMessage request = new GetDataMessage();
+            request.addBlock(hash, true);
+            sendMessage(request);
+            return result.get(BitherjSettings.PROTOCOL_TIMEOUT, TimeUnit.MILLISECONDS);
+        } finally {
+            synchronized (this) {
+                witnessBlockHash = null;
+                witnessBlock = null;
+            }
+        }
+    }
+
+    private synchronized void processBlock(BlockMessage message) {
+        if (witnessBlock != null && Arrays.equals(witnessBlockHash, message.getBlockHash())) {
+            witnessBlock.set(message);
+        }
+    }
+
+    private synchronized void cancelWitnessBlock() {
+        if (witnessBlock != null) witnessBlock.cancel(false);
     }
 
     private void startFilteredBlock(FilteredBlockMessage m) {
@@ -889,6 +998,13 @@ public class Peer extends PeerSocketHandler {
         }
         this.versionMessage = version;
         this.version = version.clientVersion;
+        // Public SPV peers must accept filterload. A user-configured node may grant
+        // Bloom access individually without advertising NODE_BLOOM to everyone.
+        if ((!customPeer && !version.isBloomFilteringSupported())
+                || (relayProbe && version.clientVersion < FeeFilterMessage.MIN_PROTOCOL_VERSION)) {
+            disconnect();
+            return;
+        }
         log.debug("Peer " + getPeerAddress().getHostAddress() + " got version : " + version.toString());
         if (this.version < BitherjSettings.MIN_PROTO_VERSION) {
             disconnect();
@@ -970,6 +1086,16 @@ public class Peer extends PeerSocketHandler {
     private void processReject(RejectMessage m) {
         exceptionCaught(new ProtocolException("Peer " + getPeerAddress().getHostAddress() + " " +
                 "Rejected. \n" + m.toString()));
+    }
+
+    void refreshBloomFilterAndMempool(BloomFilter filter) {
+        if (state != State.Connected) return;
+        // An earlier announcement may have been discarded before the address was in the wallet.
+        synchronized (knownTxHashes) {
+            knownTxHashes.clear();
+        }
+        sendFilterLoadMessage(filter);
+        sendMemPoolMessage();
     }
 
     public void sendFilterLoadMessage(BloomFilter filter) {
@@ -1171,6 +1297,7 @@ public class Peer extends PeerSocketHandler {
     public void connectionClosed() {
         synchronized (this) {
             state = State.Disconnected;
+            cancelWitnessBlock();
             requestedBlocks.clear();
             setTimeoutEnabled(false);
         }

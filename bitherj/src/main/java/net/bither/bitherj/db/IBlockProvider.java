@@ -41,6 +41,8 @@ public interface IBlockProvider {
 
     Block getMainChainBlock(byte[] blockHash);
 
+    Block getMainChainBlockByHeight(int height);
+
 //    List<byte[]> exists(List<byte[]> blockHashes);
 
     void addBlocks(List<Block> blockItemList);
