@@ -12,7 +12,7 @@ public class MempoolSpaceGetLatestBlockApi extends HttpsGetResponse<Block> {
 
     @Override
     public void setResult(String response) throws Exception {
-        int latestHeight = Integer.parseInt(response);
+        int latestHeight = Integer.parseInt(response.trim());
         this.result = BlockUtil.getLatestBlockHeightFromMempoolSpace(latestHeight);
     }
 }

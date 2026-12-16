@@ -31,6 +31,10 @@ import java.io.File;
 public class TestImplAbstractApp extends AbstractApp {
     private CookieStore cookieStore = new BasicCookieStore();
 
+    public BlockChain newBlockChain() {
+        return new BlockChain();
+    }
+
     @Override
     public TrustCert initTrustCert() {
         return null;
@@ -39,6 +43,9 @@ public class TestImplAbstractApp extends AbstractApp {
     @Override
     public ISetting initSetting() {
         return new ISetting() {
+            private boolean downloadSpvFinish = true;
+            private boolean doneSyncFromSpv = true;
+
             @Override
             public BitherjSettings.AppMode getAppMode() {
                 return BitherjSettings.AppMode.HOT;
@@ -46,12 +53,12 @@ public class TestImplAbstractApp extends AbstractApp {
 
             @Override
             public boolean getBitherjDoneSyncFromSpv() {
-                return true;
+                return doneSyncFromSpv;
             }
 
             @Override
             public void setBitherjDoneSyncFromSpv(boolean isDone) {
-                // AppSharedPreference.getInstance().setBitherjDoneSyncFromSpv(isDone);
+                doneSyncFromSpv = isDone;
             }
 
             @Override
@@ -86,12 +93,12 @@ public class TestImplAbstractApp extends AbstractApp {
 
             @Override
             public boolean getDownloadSpvFinish() {
-                return true;
+                return downloadSpvFinish;
             }
 
             @Override
             public void setDownloadSpvFinish(boolean finish) {
-                // AppSharedPreference.getInstance().setDownloadSpvFinish(finish);
+                downloadSpvFinish = finish;
             }
 
             @Override

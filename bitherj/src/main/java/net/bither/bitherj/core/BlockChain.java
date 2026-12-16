@@ -34,7 +34,7 @@ public class BlockChain {
     private static BlockChain uniqueInstance = new BlockChain();
     private static final Logger log = LoggerFactory.getLogger(BlockChain.class);
     protected HashMap<byte[], Block> singleBlocks;
-    protected Block lastBlock;
+    protected volatile Block lastBlock;
     protected Block lastOrphanBlock;
 
     BlockChain() {
@@ -51,21 +51,17 @@ public class BlockChain {
     }
 
 
-    public boolean isMainnetCheckpoint(Block block) {
-        return MainnetHeaders.isCheckpoint(block);
-    }
-
-    // An interrupted launch may have written the seed before saving the preference.
-    public synchronized Block initializeMainnet() {
-        Block seed = MainnetHeaders.checkpoint();
-        if (getBlockCount() == 0) {
+    // A previous launch may have written the block before saving the preference.
+    public synchronized Block initializeMainnet(Block seed) {
+        if (seed != null && getBlockCount() == 0) {
+            seed.verifySpvBlock();
             seed.setMain(true);
-            AbstractDb.blockProvider.addBlock(seed);
+            addBlock(seed);
         }
         Block stored = AbstractDb.blockProvider.getLastBlock();
         if (stored == null || !stored.isMain() || !Arrays.equals(stored.calculateHash(), stored.getBlockHash())
-                || (stored.getBlockNo() == seed.getBlockNo() &&
-                    !Arrays.equals(seed.getBlockHash(), stored.getBlockHash()))) {
+                || (seed != null && (stored.getBlockNo() != seed.getBlockNo()
+                    || !Arrays.equals(seed.getBlockHash(), stored.getBlockHash())))) {
             throw new VerificationException("Invalid stored SPV block");
         }
         stored.verifyHeader();
@@ -74,12 +70,25 @@ public class BlockChain {
     }
 
     public void addSPVBlock(Block block) {
-        // only none block need add spv block
-        if (this.getBlockCount() == 0) {
-            block.setMain(true);
-            this.addBlock(block);
-            this.lastBlock = block;
-        }
+        if (lastBlock == null) initializeMainnet(block);
+    }
+
+    synchronized boolean correctInitialBlock(Block original, Block replacement, boolean completed) {
+        replacement.verifySpvBlock();
+        boolean sameHeight = original.getBlockNo() == replacement.getBlockNo();
+        boolean sameHash = Arrays.equals(original.getBlockHash(), replacement.getBlockHash());
+        if (sameHeight == sameHash || lastBlock == null || lastBlock.getBlockNo() != original.getBlockNo()
+                || !Arrays.equals(lastBlock.getBlockHash(), original.getBlockHash()) || getBlockCount() != 1)
+            return false;
+        if (completed && (!sameHeight || replacement.getBlockBits() != original.getBlockBits()
+                || !Arrays.equals(replacement.getBlockPrev(), original.getBlockPrev()))) return false;
+        AbstractDb.blockProvider.replaceInitialBlock(original, replacement);
+        Block stored = AbstractDb.blockProvider.getLastBlock();
+        if (stored == null || !stored.isMain() || stored.getBlockNo() != replacement.getBlockNo()
+                || !Arrays.equals(stored.getBlockHash(), replacement.getBlockHash())
+                || !Arrays.equals(stored.calculateHash(), replacement.getBlockHash())) return false;
+        lastBlock = stored;
+        return true;
     }
 
     public void addBlocks(List<Block> blocks) {
@@ -265,8 +274,6 @@ public class BlockChain {
         int periodStartTime = 0;
         int interval = BitherjSettings.BLOCK_DIFFICULTY_INTERVAL;
         if (block.getBlockNo() % interval == 0) {
-            // The pinned header fixes the target even if earlier blocks were pruned.
-            if (MainnetHeaders.isCheckpoint(block, prev)) return;
             int start = block.getBlockNo() - interval;
             Block cursor = batchParent;
             if (start > batchParent.getBlockNo()) {

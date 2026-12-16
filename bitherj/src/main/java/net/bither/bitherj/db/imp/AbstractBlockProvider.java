@@ -234,6 +234,38 @@ public abstract class AbstractBlockProvider extends AbstractProvider implements 
         }
     }
 
+    @Override
+    public void repairMainChainBlock(Block damaged, Block verified) {
+        // Change only the damaged main-chain row. Never delete it before the write succeeds.
+        String key = Base58.encode(damaged.getBlockHash());
+        // A malformed Base58 key cannot round-trip through decode/encode. In that case
+        // match only empty or malformed keys, never a valid replacement at this height.
+        String match = key.isEmpty() ? "(block_hash='' or block_hash glob ?)" : "block_hash=?";
+        String sql = "update blocks set block_hash=?,block_root=?,block_ver=?,block_bits=?,block_nonce=?,block_time=?,block_prev=? " +
+                "where block_no=? and is_main=1 and " + match;
+        execUpdate(sql, new String[] {
+                Base58.encode(verified.getBlockHash()), Base58.encode(verified.getBlockRoot()),
+                Long.toString(verified.getBlockVer()), Long.toString(verified.getBlockBits()),
+                Long.toString(verified.getBlockNonce()), Integer.toString(verified.getBlockTime()),
+                Base58.encode(verified.getBlockPrev()), Integer.toString(verified.getBlockNo()),
+                key.isEmpty() ? "*[^" + new String(Base58.ALPHABET) + "]*" : key
+        });
+    }
+
+    @Override
+    public void replaceInitialBlock(Block original, Block verified) {
+        // Never alter an established chain or move a wallet transaction to a different block.
+        execUpdate("update blocks set block_no=?,block_hash=?,block_root=?,block_ver=?,block_bits=?," +
+                "block_nonce=?,block_time=?,block_prev=? where block_no=? and block_hash=? and is_main=1 " +
+                "and (select count(*) from blocks)=1 and not exists (select 1 from txs where block_no=?)",
+                new String[]{Integer.toString(verified.getBlockNo()), Base58.encode(verified.getBlockHash()),
+                        Base58.encode(verified.getBlockRoot()), Long.toString(verified.getBlockVer()),
+                        Long.toString(verified.getBlockBits()), Long.toString(verified.getBlockNonce()),
+                        Integer.toString(verified.getBlockTime()), Base58.encode(verified.getBlockPrev()),
+                        Integer.toString(original.getBlockNo()), Base58.encode(original.getBlockHash()),
+                        Integer.toString(original.getBlockNo())});
+    }
+
     public boolean blockExists(byte[] blockHash) {
         String sql = "select count(0) cnt from blocks where block_hash=?";
         final int[] cnt = {0};
@@ -307,7 +339,8 @@ public abstract class AbstractBlockProvider extends AbstractProvider implements 
             try {
                 blockHash = Base58.decode(c.getString(idColumn));
             } catch (AddressFormatException e) {
-                e.printStackTrace();
+                // null makes Block.getBlockHash() compute a new hash and hide the damaged key.
+                blockHash = new byte[0];
             }
         }
         idColumn = c.getColumnIndex(AbstractDb.BlocksColumns.BLOCK_NO);
@@ -319,7 +352,7 @@ public abstract class AbstractBlockProvider extends AbstractProvider implements 
             nonce = c.getLong(idColumn);
         }
         idColumn = c.getColumnIndex(AbstractDb.BlocksColumns.BLOCK_PREV);
-        if (idColumn != -1) {
+        if (idColumn != -1 && !c.isNull(idColumn)) {
             try {
                 prevBlock = Base58.decode(c.getString(idColumn));
             } catch (AddressFormatException e) {

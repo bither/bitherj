@@ -251,7 +251,6 @@ public class Block extends Message {
     }
 
     public void verifyDifficultyFromPreviousBlock(Block prev) {
-        if (MainnetHeaders.isCheckpoint(this, prev)) return;
         // checkState(lock.isHeldByCurrentThread());
 
         // Is this supposed to be a difficulty transition point?
@@ -284,6 +283,9 @@ public class Block extends Message {
                         "Difficulty transition point but we did not find a way back to the genesis block.");
             }
             cursor = get(cursor.getBlockPrev());
+        }
+        if (cursor == null) {
+            throw new VerificationException("Missing first block of difficulty period");
         }
         long elapsed = System.currentTimeMillis() - now;
         if (elapsed > 50)
@@ -404,6 +406,16 @@ public class Block extends Message {
         } else {
             return false;
         }
+    }
+
+    // Start at a difficulty boundary so the next retarget can be checked locally.
+    public void verifySpvBlock() {
+        if (blockNo <= 0 || blockNo % BitherjSettings.BLOCK_DIFFICULTY_INTERVAL != 0
+                || blockPrev == null || blockPrev.length != 32 || blockRoot == null || blockRoot.length != 32
+                || !Arrays.equals(calculateHash(), getBlockHash())) {
+            throw new VerificationException("Invalid SPV starting block");
+        }
+        verifyHeader();
     }
 
     /**

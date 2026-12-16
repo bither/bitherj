@@ -17,16 +17,75 @@
 package net.bither.bitherj.core;
 
 import net.bither.bitherj.db.AbstractDb;
+import net.bither.bitherj.db.IAddressProvider;
+import net.bither.bitherj.db.IBlockProvider;
+import net.bither.bitherj.db.IHDAccountAddressProvider;
+import net.bither.bitherj.db.IHDAccountProvider;
+import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.utils.Utils;
 
 import org.junit.Test;
 
+import java.lang.reflect.Proxy;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Date;
 
 import static org.junit.Assert.*;
 
 public class TxTest {
+    @Test
+    public void confirmationsBeforeAndAfterSpvInitialization() {
+        IBlockProvider blocks = AbstractDb.blockProvider;
+        IAddressProvider addresses = AbstractDb.addressProvider;
+        IHDAccountProvider accounts = AbstractDb.hdAccountProvider;
+        IHDAccountAddressProvider accountAddresses = AbstractDb.hdAccountAddressProvider;
+        ITxProvider transactions = AbstractDb.txProvider;
+        Tx tx = new Tx();
+        tx.setBlockNo(100);
+        Object provider = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[]{
+                IBlockProvider.class, IAddressProvider.class, IHDAccountProvider.class,
+                IHDAccountAddressProvider.class, ITxProvider.class}, (proxy, method, args) -> {
+            switch (method.getName()) {
+                case "cleanOldBlock": case "getLastBlock": case "getLastOrphanBlock":
+                case "getAddressAddMode": return null;
+                case "hasMnemonicSeed": case "hdAccountIsXRandom": return false;
+                case "getRecentlyTxsByAccount": case "getRecentlyTxsByAddress":
+                    assertEquals(97, args[1]);
+                    assertEquals(1, args[2]);
+                    return Collections.singletonList(tx);
+                default: throw new AssertionError(method);
+            }
+        });
+        AbstractDb.blockProvider = (IBlockProvider) provider;
+        BlockChain chain = BlockChain.getInstance();
+        Block savedTip = chain.getLastBlock();
+        try {
+            AbstractDb.addressProvider = (IAddressProvider) provider;
+            AbstractDb.hdAccountProvider = (IHDAccountProvider) provider;
+            AbstractDb.hdAccountAddressProvider = (IHDAccountAddressProvider) provider;
+            AbstractDb.txProvider = (ITxProvider) provider;
+            HDAccount account = new HDAccount(1) { @Override public void updateBalance() {} };
+            Address address = new Address();
+            chain.lastBlock = null;
+            assertEquals(0, tx.getConfirmationCount());
+            assertTrue(address.getRecentlyTxsWithConfirmationCntLessThan(6, 1).isEmpty());
+            assertTrue(account.getRecentlyTxsWithConfirmationCntLessThan(6, 1).isEmpty());
+            chain.lastBlock = new Block();
+            chain.lastBlock.setBlockNo(102);
+            assertEquals(3, tx.getConfirmationCount());
+            assertSame(tx, address.getRecentlyTxsWithConfirmationCntLessThan(6, 1).get(0));
+            assertSame(tx, account.getRecentlyTxsWithConfirmationCntLessThan(6, 1).get(0));
+        } finally {
+            chain.lastBlock = savedTip;
+            AbstractDb.blockProvider = blocks;
+            AbstractDb.addressProvider = addresses;
+            AbstractDb.hdAccountProvider = accounts;
+            AbstractDb.hdAccountAddressProvider = accountAddresses;
+            AbstractDb.txProvider = transactions;
+        }
+    }
+
     @Test
     public void testDb() {
         Tx tx = new Tx();

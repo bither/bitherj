@@ -98,6 +98,9 @@ public class Peer extends PeerSocketHandler {
     public volatile State state;
 
     private MainnetHeaders verifiedHeaders;
+    volatile MainnetHeaders initialCheck;
+    volatile int suggestedHeight;
+    volatile boolean rejectedReplay;
     private MainnetHeaders probeBase;
     private List<byte[]> probeLocators;
     private boolean retriedEmptyProbe;
@@ -181,6 +184,8 @@ public class Peer extends PeerSocketHandler {
             sentVerAck = gotVerAck = false;
             feeFilter = -1;
             verifiedHeaders = null;
+            suggestedHeight = 0;
+            rejectedReplay = false;
             probeBase = null;
             probeLocators = null;
             pendingHeaders = null;
@@ -890,25 +895,24 @@ public class Peer extends PeerSocketHandler {
 
     private void requestMainnetHeadersAfter(byte[] locator) {
         setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
-        List<byte[]> locators = Arrays.equals(locator, MainnetHeaders.CHECKPOINT_PARENT)
-                ? Collections.singletonList(locator) : Arrays.asList(locator, MainnetHeaders.CHECKPOINT_PARENT);
+        List<byte[]> locators = Arrays.asList(locator, pendingHeaders.anchorParent());
         sendMessage(new GetHeadersMessage(locators, Sha256Hash.ZERO_HASH.getBytes()));
     }
 
     synchronized void requestHeaderCheck() {
         if (pendingHeaders != null || state == State.Disconnected) return;
         headersSubmitted = false;
-        probeBase = PeerManager.instance().cachedHeaders();
-        probeLocators = probeBase == null ? null : probeBase.locators();
-        retriedEmptyProbe = false;
-        pendingHeaders = new MainnetHeaders();
-        setTimeoutEnabled(true);
+        probeBase = initialCheck != null ? initialCheck : PeerManager.instance().cachedHeaders();
         if (probeBase == null) {
-            requestMainnetHeadersAfter(MainnetHeaders.CHECKPOINT_PARENT);
-        } else {
-            setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
-            sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
+            disconnect();
+            return;
         }
+        probeLocators = probeBase.locators();
+        retriedEmptyProbe = false;
+        pendingHeaders = probeBase.restart();
+        setTimeoutEnabled(true);
+        setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
+        sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
     }
 
     boolean checkingHeaders() {
@@ -933,19 +937,38 @@ public class Peer extends PeerSocketHandler {
             if (prefix != null) pendingHeaders = candidate = prefix;
         }
         if (candidate.tip() != null && !headers.isEmpty()
-                && Arrays.equals(headers.get(0).getBlockPrev(), MainnetHeaders.CHECKPOINT_PARENT)) {
+                && Arrays.equals(headers.get(0).getBlockPrev(), candidate.anchorParent())) {
             // The peer used our fallback locator after a reorg between header batches.
-            candidate = new MainnetHeaders();
+            candidate = candidate.restart();
             pendingHeaders = candidate;
         }
         // An earlier wallet getheaders response may still be in flight on this connection.
         if (refresh && !headers.isEmpty() && !candidate.followsTip(headers.get(0))) return;
         if (refresh && headers.isEmpty() && candidate.tip() == null && !retriedEmptyProbe) return;
-        for (Block header : headers) {
-            candidate.append(header);
+        boolean initial = !refresh && !relayProbe && !candidate.needsReplay();
+        try {
+            for (Block header : headers) candidate.append(header);
+        } catch (VerificationException invalid) {
+            if (!refresh && !relayProbe) {
+                if (initial && initialCheck == null) suggestedHeight = candidate.firstHeight;
+                rejectedReplay = candidate.missingRestoreTip(versionMessage.bestHeight);
+                disconnect();
+                return;
+            }
+            throw invalid;
+        }
+        if (initial && headers.size() < HeadersMessage.MAX_HEADERS &&
+                (initialCheck != null || candidate.firstHeight == PeerManager.instance().getLastBlockHeight())) {
+            int height = candidate.suggestedHeight(versionMessage.bestHeight, headers.isEmpty());
+            if (height != 0) {
+                if (initialCheck == null) suggestedHeight = height;
+                disconnect();
+                return;
+            }
         }
         Block tip = candidate.tip();
         if (tip == null || (!refresh && headers.isEmpty() && tip.getBlockNo() < versionMessage.bestHeight)) {
+            rejectedReplay = !refresh && candidate.missingRestoreTip(versionMessage.bestHeight);
             disconnect();
         } else if (headers.size() == HeadersMessage.MAX_HEADERS || (!refresh && tip.getBlockNo() < versionMessage.bestHeight)) {
             requestMainnetHeadersAfter(tip.getBlockHash());
@@ -954,13 +977,19 @@ public class Peer extends PeerSocketHandler {
             setTimeoutEnabled(false);
             if (refresh) {
                 PeerManager.instance().peerHeadersVerified(this, candidate);
+            } else if (candidate.needsReplay() || initialCheck != null) {
+                PeerManager.instance().verifyRestoredHeaders(this, candidate);
             } else {
-                finishHeaderCheck(candidate);
-                state = State.Connected;
-                PeerManager.instance().peerConnected(this);
-                ping();
+                finishInitialHeaders(candidate);
             }
         }
+    }
+
+    void finishInitialHeaders(MainnetHeaders candidate) {
+        if (state != State.Connecting || !finishHeaderCheck(candidate)) return;
+        state = State.Connected;
+        PeerManager.instance().peerConnected(this);
+        ping();
     }
 
     synchronized boolean finishHeaderCheck(MainnetHeaders candidate) {

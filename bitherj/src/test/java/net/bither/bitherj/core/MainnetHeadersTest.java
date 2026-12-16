@@ -1,5 +1,6 @@
 package net.bither.bitherj.core;
 
+import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.db.imp.AbstractBlockProvider;
 import net.bither.bitherj.db.imp.base.IDb;
 import net.bither.bitherj.exception.VerificationException;
@@ -12,25 +13,272 @@ import java.util.List;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 public class MainnetHeadersTest {
-    // Public mainnet headers 977760 through 977762, serialized in wire order.
-    private static final String CHECKPOINT =
+    // Public mainnet headers at two consecutive difficulty boundaries and after the first.
+    private static final int NEXT_PERIOD = 979776;
+    private static final String PERIOD_START =
             "0040bf31bfddb3ed4ce890a6cd46f25dfc6c8b324096898e894c01000000000000000000"
             + "a65c6dc9d964e093e833374e7905849eef42f34000bc039f960f9e2d8c4d5edc6012096ba3f00117c42a2697";
-    private static final String FIRST =
+    static final String FIRST =
             "00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
             + "1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22";
     private static final String SECOND =
             "00e016281f88f4b7d44cda00aee0636d4cc52e5fa40d3bcd90a300000000000000000000"
             + "1d94b6699456192d35c49b0838b3d37b257f1e13f0ae4b283c5b54396e605c2f3d17096ba3f001172b2c468a";
+    private static final String RETARGET =
+            "00e0a628f35c793db65a724843b054e894fe3aca2b233df807b901000000000000000000"
+            + "07c800182295e6278f4f7478317b213d1b542c2dde120eafe214855d495c94add8f41c6b09170217400abc28";
+
+    static Block periodStart() {
+        Block block = new Block(Utils.hexStringToByteArray(PERIOD_START));
+        block.setBlockNo(NEXT_PERIOD - BitherjSettings.BLOCK_DIFFICULTY_INTERVAL);
+        return block;
+    }
+
+    private static final MainnetHeaders.PeriodSource NO_DOWNLOAD = (height, hash) -> {
+        throw new AssertionError("Unexpected SPV request at " + height);
+    };
+
+    @Test
+    public void replayTheWalletPeriodWhenThereIsNoResumeRecord() throws Exception {
+        Block seed = new Block(Utils.hexStringToByteArray(RETARGET));
+        seed.setBlockNo(NEXT_PERIOD);
+        seed.setMain(true);
+        AbstractBlockProvider db = new AbstractBlockProvider() {
+            public Block getLastBlock() { return seed; }
+            public Block getMainChainBlockByHeight(int height) {
+                return height == seed.getBlockNo() ? seed : null;
+            }
+            public List<Block> getBlocksFrom(int height) { return Arrays.asList(seed); }
+            public IDb getReadDb() { throw new AssertionError(); }
+            public IDb getWriteDb() { throw new AssertionError(); }
+        };
+        MainnetHeaders base = MainnetHeaders.fromWallet(db, NO_DOWNLOAD);
+        assertNull(base.tip());
+        assertArrayEquals(seed.getBlockPrev(), base.locators().get(0));
+        MainnetHeaders proof = base.prefix(seed.getBlockPrev(), base.locators());
+        proof.append(new Block(Utils.hexStringToByteArray(RETARGET)));
+        assertEquals(NEXT_PERIOD, proof.tip().getBlockNo());
+        MainnetHeaders restored = MainnetHeaders.restore(proof.resumeRecord(seed), db);
+        assertEquals(0, restored.compareWork(proof));
+        assertArrayEquals(seed.getBlockPrev(), restored.restart().locators().get(0));
+    }
+
+    @Test
+    public void replayCurrentPeriodWhenOlderStoredHeaderIsCorrupt() throws Exception {
+        Block previous = periodStart();
+        Block current = new Block(Utils.hexStringToByteArray(RETARGET));
+        current.setBlockNo(NEXT_PERIOD);
+        AbstractBlockProvider db = new AbstractBlockProvider() {
+            public Block getLastBlock() { return current; }
+            public Block getMainChainBlockByHeight(int height) {
+                if (height == previous.getBlockNo()) return previous;
+                return height == current.getBlockNo() ? current : null;
+            }
+            public IDb getReadDb() { throw new AssertionError(); }
+            public IDb getWriteDb() { throw new AssertionError(); }
+        };
+        assertArrayEquals(previous.getBlockPrev(), MainnetHeaders.fromWallet(db, NO_DOWNLOAD).anchorParent());
+        previous.setBlockTime(previous.getBlockTime() + 1);
+        MainnetHeaders replay = MainnetHeaders.fromWallet(db, NO_DOWNLOAD);
+        assertArrayEquals(current.getBlockPrev(), replay.anchorParent());
+        replay.append(new Block(Utils.hexStringToByteArray(RETARGET)));
+        assertEquals(NEXT_PERIOD, replay.tip().getBlockNo());
+    }
+
+    static class Wallet extends AbstractBlockProvider {
+        final int height = periodStart().getBlockNo();
+        final Block first = new Block(Utils.hexStringToByteArray(FIRST));
+        final Block tip = new Block(Utils.hexStringToByteArray(SECOND));
+        Block start;
+        boolean missingFirst;
+        int writes;
+
+        Wallet() {
+            first.setMain(true);
+            first.setBlockNo(height + 1);
+            tip.setMain(true);
+            tip.setBlockNo(height + 2);
+        }
+        public Block getLastBlock() { return tip; }
+        public Block getMainChainBlockByHeight(int h) {
+            if (h == height) return start;
+            return h == height + 1 && !missingFirst ? first : null;
+        }
+        public List<Block> getBlocksFrom(int h) {
+            assertEquals(height, h);
+            return missingFirst ? Arrays.asList(tip) : Arrays.asList(tip, first);
+        }
+        public void addBlock(Block block) {
+            assertTrue(block.isMain());
+            if (block.getBlockNo() == height + 1) {
+                assertTrue(missingFirst);
+                assertArrayEquals(first.getBlockHash(), block.getBlockHash());
+                missingFirst = false;
+            } else {
+                assertNull(start);
+                assertEquals(height, block.getBlockNo());
+                start = block;
+            }
+            writes++;
+        }
+        public void repairMainChainBlock(Block old, Block block) { assertTrue(start == old); start = block; writes++; }
+        public IDb getReadDb() { throw new AssertionError(); }
+        public IDb getWriteDb() { throw new AssertionError(); }
+    }
+
+    @Test
+    public void recoverOnlyTheMissingOrDamagedBoundaryThenReuseItOffline() throws Exception {
+        for (boolean damaged : new boolean[]{false, true}) {
+            Wallet db = new Wallet();
+            if (damaged) {
+                db.start = periodStart();
+                db.start.setBlockTime(db.start.getBlockTime() + 1);
+            }
+            MainnetHeaders proof = MainnetHeaders.fromWallet(db, (height, hash) -> {
+                assertEquals(db.height, height);
+                assertArrayEquals(periodStart().getBlockHash(), hash);
+                return periodStart();
+            });
+            assertTrue(db.start.isMain());
+            assertEquals(1, db.writes);
+            proof.append(periodStart());
+            proof.append(db.first);
+            proof.append(db.tip);
+            assertEquals(db.tip.getBlockNo(), proof.syncStartHeight(db.tip, db));
+            assertArrayEquals(proof.anchorParent(), MainnetHeaders.fromWallet(db, NO_DOWNLOAD).anchorParent());
+            assertEquals(1, db.writes);
+        }
+    }
+
+    @Test
+    public void gapBeforeRetainedTipNeedsAnUnbrokenPeerProofBeforeWriting() throws Exception {
+        Wallet db = new Wallet();
+        db.missingFirst = true;
+        MainnetHeaders base = MainnetHeaders.fromWallet(db, (height, hash) -> {
+            assertEquals(db.height, height);
+            assertNull(hash);
+            return periodStart();
+        });
+        assertTrue(base.needsReplay());
+        MainnetHeaders proof = base.prefix(base.anchorParent(), base.locators());
+        proof.append(periodStart());
+        proof.append(db.first.cloneAsHeader());
+        try {
+            proof.saveReplay(db);
+            org.junit.Assert.fail("Peer stopped before the wallet tip");
+        } catch (VerificationException expected) {
+            assertEquals(0, db.writes);
+        }
+        proof.append(db.tip.cloneAsHeader());
+        db.tip.setBlockNo(db.height + 3);
+        try {
+            proof.saveReplay(db);
+            org.junit.Assert.fail("Wallet changed during verification");
+        } catch (VerificationException expected) {
+            assertEquals(0, db.writes);
+        }
+        db.tip.setBlockNo(db.height + 2);
+        proof.saveReplay(db);
+        assertEquals(2, db.writes);
+        assertFalse(proof.needsReplay());
+        assertArrayEquals(base.anchorParent(), MainnetHeaders.fromWallet(db, NO_DOWNLOAD).anchorParent());
+        assertEquals(2, db.writes);
+    }
+
+    @Test
+    public void repairTheMissingParentEvenWhenTheBoundaryIsPresent() throws Exception {
+        Wallet db = new Wallet();
+        db.start = periodStart();
+        db.start.setMain(true);
+        db.missingFirst = true;
+        MainnetHeaders proof = MainnetHeaders.fromWallet(db, NO_DOWNLOAD).restart();
+        assertTrue(proof.needsReplay());
+        proof.append(periodStart());
+        proof.append(db.first.cloneAsHeader());
+        proof.append(db.tip.cloneAsHeader());
+        assertEquals(0, db.writes);
+        proof.saveReplay(db);
+        assertEquals(1, db.writes);
+        assertFalse(db.missingFirst);
+        assertFalse(MainnetHeaders.fromWallet(db, NO_DOWNLOAD).needsReplay());
+    }
+
+    @Test
+    public void rejectMislabelledCandidateAndRetryOnlyForTheUnchangedWallet() throws Exception {
+        Wallet db = new Wallet();
+        db.missingFirst = true;
+        Block wrong = db.first.cloneAsHeader();
+        wrong.setBlockNo(db.height);
+        MainnetHeaders base = MainnetHeaders.fromWallet(db, (height, hash) -> wrong);
+        MainnetHeaders proof = base.restart();
+        proof.append(db.first.cloneAsHeader());
+        assertFalse(proof.missingRestoreTip(db.height + 1));
+        assertTrue(proof.missingRestoreTip(db.height + 2));
+        try {
+            proof.append(db.tip.cloneAsHeader());
+            org.junit.Assert.fail("Wallet tip appeared at the wrong height");
+        } catch (VerificationException expected) {
+            assertEquals(0, db.writes);
+        }
+        db.tip.setBlockNo(db.height + 3);
+        try {
+            base.retryReplay(periodStart(), db);
+            org.junit.Assert.fail("Wallet changed before API fallback");
+        } catch (VerificationException expected) {
+            assertEquals(0, db.writes);
+        }
+        db.tip.setBlockNo(db.height + 2);
+        proof = base.retryReplay(periodStart(), db);
+        proof.append(periodStart());
+        proof.append(db.first.cloneAsHeader());
+        proof.append(db.tip.cloneAsHeader());
+        proof.saveReplay(db);
+        assertEquals(2, db.writes);
+    }
+
+    @Test
+    public void onlyDiscrepantInitialProofsSuggestABoundaryCheck() {
+        Block start = periodStart();
+        MainnetHeaders proof = new MainnetHeaders(start);
+        int height = start.getBlockNo();
+        proof.append(start);
+        assertEquals(0, proof.suggestedHeight(height, true));
+        assertEquals(0, proof.suggestedHeight(height + 1, false));
+        assertEquals(height, proof.suggestedHeight(height + 1, true));
+        assertEquals(height + 2016, proof.suggestedHeight(height + 2016, true));
+        assertEquals(height - 2016, proof.suggestedHeight(height - 2016, false));
+        assertEquals(0, proof.suggestedHeight(height - 1, false));
+        assertEquals(0, proof.suggestedHeight(Integer.MAX_VALUE, true));
+    }
+
+    @Test
+    public void rejectWrongBoundaryOrBrokenSuffixWithoutWriting() throws Exception {
+        for (int bad = 0; bad < 4; bad++) {
+            Wallet db = new Wallet();
+            Block candidate = periodStart();
+            if (bad == 0) candidate.setBlockNo(NEXT_PERIOD);
+            if (bad == 1) candidate.setBlockHash(new byte[32]);
+            if (bad == 2) db.tip.setBlockTime(db.tip.getBlockTime() + 1);
+            if (bad == 3) db.first.setBlockNo(db.height + 2);
+            try {
+                MainnetHeaders.fromWallet(db, (height, hash) -> candidate);
+                org.junit.Assert.fail("Invalid recovery accepted");
+            } catch (VerificationException expected) {
+                assertEquals(0, db.writes);
+                assertNull(db.start);
+            }
+        }
+    }
 
     @Test
     public void retryBelowThePeersTipWithoutTrustingItsHeight() {
-        MainnetHeaders cache = new MainnetHeaders();
-        Block seed = MainnetHeaders.checkpoint();
+        Block seed = periodStart();
+        MainnetHeaders cache = new MainnetHeaders(seed);
         Block first = new Block(Utils.hexStringToByteArray(FIRST));
         cache.append(seed);
         cache.append(first);
@@ -42,15 +290,14 @@ public class MainnetHeadersTest {
         MainnetHeaders replay = cache.prefix(seed.getBlockHash(), retry);
         replay.append(first);
         assertTrue(replay.compareWork(cache) < 0);
-        assertArrayEquals(MainnetHeaders.CHECKPOINT_PARENT, cache.retryLocators(seed.getBlockNo()).get(0));
+        assertArrayEquals(seed.getBlockPrev(), cache.retryLocators(seed.getBlockNo()).get(0));
         assertArrayEquals(seed.getBlockHash(), cache.retryLocators(0xffffffffL).get(0));
     }
 
     @Test
     public void resumeOnlyFromVerifiedWalletHeaders() {
         final Block first = new Block(Utils.hexStringToByteArray(FIRST));
-        final Block seed = MainnetHeaders.checkpoint();
-        assertArrayEquals(new Block(Utils.hexStringToByteArray(CHECKPOINT)).getBlockHash(), seed.getBlockHash());
+        final Block seed = periodStart();
         seed.setMain(true);
         first.setMain(true);
         AbstractBlockProvider db = new AbstractBlockProvider() {
@@ -59,7 +306,7 @@ public class MainnetHeadersTest {
             public IDb getReadDb() { throw new AssertionError(); }
             public IDb getWriteDb() { throw new AssertionError(); }
         };
-        MainnetHeaders original = new MainnetHeaders();
+        MainnetHeaders original = new MainnetHeaders(seed);
         original.append(seed);
         original.append(first);
         byte[] record = original.resumeRecord(first);
@@ -86,8 +333,8 @@ public class MainnetHeadersTest {
 
     @Test
     public void waitForMoreWorkBeforeSwitchingForks() {
-        MainnetHeaders headers = new MainnetHeaders();
-        final Block checkpoint = new Block(Utils.hexStringToByteArray(CHECKPOINT));
+        final Block checkpoint = periodStart();
+        MainnetHeaders headers = new MainnetHeaders(checkpoint);
         headers.append(checkpoint);
         Block first = new Block(Utils.hexStringToByteArray(FIRST));
         headers.append(first);
@@ -114,8 +361,8 @@ public class MainnetHeadersTest {
 
     @Test
     public void recoverForkAtCheckpointOnlyWithKnownParentAndMoreWork() {
-        MainnetHeaders headers = new MainnetHeaders();
-        Block checkpoint = new Block(Utils.hexStringToByteArray(CHECKPOINT));
+        Block checkpoint = periodStart();
+        MainnetHeaders headers = new MainnetHeaders(checkpoint);
         headers.append(checkpoint);
         Block fork = checkpoint.cloneAsHeader();
         fork.setBlockHash(new byte[32]);
@@ -140,25 +387,37 @@ public class MainnetHeadersTest {
     @Test
     public void verifyNextMainnetDifficultyPeriod() {
         Block previous = new Block();
-        previous.setBlockNo(979775);
+        previous.setBlockNo(NEXT_PERIOD - 1);
         previous.setBlockTime(1797059766);
         previous.setBlockBits(0x1701f0a3L);
-        Block retarget = new Block(Utils.hexStringToByteArray(
-                "00e0a628f35c793db65a724843b054e894fe3aca2b233df807b901000000000000000000"
-                + "07c800182295e6278f4f7478317b213d1b542c2dde120eafe214855d495c94add8f41c6b09170217400abc28"));
+        Block retarget = new Block(Utils.hexStringToByteArray(RETARGET));
         retarget.verifyHeader();
-        retarget.verifyDifficultyFromPreviousBlock(previous, new Block(Utils.hexStringToByteArray(CHECKPOINT)).getBlockTime());
+        retarget.verifyDifficultyFromPreviousBlock(previous, periodStart().getBlockTime());
+    }
+
+    @Test(expected = VerificationException.class)
+    public void rejectRetargetWhenTheFirstBlockOfThePeriodIsMissing() {
+        Block previous = new Block();
+        previous.setBlockNo(NEXT_PERIOD - 1);
+        previous.setBlockHash(new byte[32]);
+        Block next = new Block() {
+            int lookups;
+            @Override public Block get(byte[] hash) {
+                return ++lookups == BitherjSettings.BLOCK_DIFFICULTY_INTERVAL ? null : previous;
+            }
+        };
+        next.verifyDifficultyFromPreviousBlock(previous);
     }
 
     @Test(expected = VerificationException.class)
     public void requireCheckpointAtStartOfProof() {
-        new MainnetHeaders().append(new Block(Utils.hexStringToByteArray(FIRST)));
+        new MainnetHeaders(periodStart()).append(new Block(Utils.hexStringToByteArray(FIRST)));
     }
 
     @Test
     public void rejectedHeaderLeavesVerifiedTipIntact() {
-        MainnetHeaders headers = new MainnetHeaders();
-        Block checkpoint = new Block(Utils.hexStringToByteArray(CHECKPOINT));
+        Block checkpoint = periodStart();
+        MainnetHeaders headers = new MainnetHeaders(checkpoint);
         headers.append(checkpoint);
         try {
             headers.append(new Block(Utils.hexStringToByteArray(SECOND)));

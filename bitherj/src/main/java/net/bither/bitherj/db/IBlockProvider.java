@@ -49,6 +49,15 @@ public interface IBlockProvider {
 
     void addBlock(Block item);
 
+    // Providers without an atomic update must leave the original row intact.
+    default void repairMainChainBlock(Block damaged, Block verified) {
+        throw new UnsupportedOperationException("Cannot repair a stored block");
+    }
+
+    default void replaceInitialBlock(Block original, Block verified) {
+        throw new UnsupportedOperationException("Cannot replace the initial block");
+    }
+
     void updateBlock(byte[] blockHash, boolean isMain);
 
     void removeBlock(byte[] blockHash);

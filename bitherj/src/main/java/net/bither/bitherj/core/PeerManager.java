@@ -21,6 +21,7 @@ import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.db.AbstractDb;
 import net.bither.bitherj.exception.VerificationException;
 import net.bither.bitherj.net.NioClientManager;
+import net.bither.bitherj.utils.BlockUtil;
 import net.bither.bitherj.utils.DnsDiscovery;
 import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.Utils;
@@ -43,6 +44,7 @@ import java.util.Random;
 import java.util.Set;
 import java.util.Timer;
 import java.util.TimerTask;
+import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
@@ -105,28 +107,143 @@ public class PeerManager {
     private volatile Peer refreshingStandby;
     private RelaySearch relaySearch;
     private volatile MainnetHeaders cachedHeaders;
-    private boolean resumeLoaded;
+    private Callable<Block> recoveryCandidates;
+    private boolean retryReplay;
     private String savedRecord;
+    private int suggestedHeight;
+    private InetAddress reportingPeer;
+    private long nextHeightCheck;
+    private Block checkingSeed;
+    private MainnetHeaders initialCheck;
 
     MainnetHeaders cachedHeaders() {
         return cachedHeaders;
     }
 
+    Callable<Block> newRecoveryCandidates(int height) {
+        return BlockUtil.recoveryCandidates(height);
+    }
+
+    private void resetPendingRecovery() {
+        recoveryCandidates = null;
+        retryReplay = false;
+        if (cachedHeaders != null && cachedHeaders.needsReplay()) cachedHeaders = null;
+    }
+
     // Called on the manager executor before opening sockets, never on the UI thread.
-    private void restoreHeaders() {
-        if (resumeLoaded) return;
-        resumeLoaded = true;
+    private void restoreHeaders(ReconnectTask attempt) throws Exception {
+        if (retryReplay) {
+            Block next = recoveryCandidates.call();
+            if (pendingReconnect != attempt || !isRunning()) throw new CancellationException();
+            cachedHeaders = cachedHeaders.retryReplay(next, AbstractDb.blockProvider);
+            retryReplay = false;
+            return;
+        }
+        if (cachedHeaders != null || AbstractDb.blockProvider == null) return;
         try {
             String record = AbstractApp.bitherjSetting.getMainnetResumeRecord();
-            if (record == null || record.length() != 200) return;
-            MainnetHeaders restored = MainnetHeaders.restore(Utils.hexStringToByteArray(record), AbstractDb.blockProvider);
-            if (restored != null && cachedHeaders == null) {
-                cachedHeaders = restored;
-                savedRecord = record;
+            if (record != null && record.length() == 200) {
+                cachedHeaders = MainnetHeaders.restore(Utils.hexStringToByteArray(record), AbstractDb.blockProvider);
+                if (cachedHeaders != null) savedRecord = record;
             }
         } catch (RuntimeException e) {
             log.warn("Ignoring unusable mainnet resume record", e);
         }
+        if (cachedHeaders == null) {
+            cachedHeaders = MainnetHeaders.fromWallet(AbstractDb.blockProvider, (height, hash) -> {
+                Block recovered;
+                if (hash == null) {
+                    recoveryCandidates = newRecoveryCandidates(height);
+                    recovered = recoveryCandidates.call();
+                } else {
+                    recovered = BlockUtil.downloadSpvBlockAtHeight(height, hash);
+                }
+                if (pendingReconnect != attempt || !isRunning()) throw new CancellationException();
+                return recovered;
+            });
+        }
+    }
+
+    private boolean canCheckInitialHeight(int height) {
+        if (!isRunning() || pendingPeerCleanups.get() != 0 || isConnected() || cachedHeaders == null
+                || cachedHeaders.needsReplay() || (doneSyncFromSPV() && height != cachedHeaders.firstHeight))
+            return false;
+        for (Peer peer : getConnectedPeers()) if (peer.state == Peer.State.Connected) return false;
+        Block local = AbstractDb.blockProvider.getLastBlock();
+        return local != null && local.getBlockNo() == cachedHeaders.firstHeight
+                && Arrays.equals(local.getBlockHash(), cachedHeaders.anchor().getBlockHash())
+                && AbstractDb.blockProvider.getBlockCount() == 1;
+    }
+
+    // Two distinct peers can trigger a lookup. Neither their heights nor the API alone change the wallet.
+    boolean shouldCheckInitialHeight(Peer peer) {
+        if (peer.suggestedHeight <= 0 || checkingSeed != null || initialCheck != null
+                || !canCheckInitialHeight(peer.suggestedHeight)) return false;
+        if (suggestedHeight != peer.suggestedHeight) {
+            suggestedHeight = peer.suggestedHeight;
+            reportingPeer = peer.getPeerAddress();
+            return false;
+        }
+        long now = nanoTime();
+        if (peer.getPeerAddress().equals(reportingPeer) || (nextHeightCheck != 0 && now - nextHeightCheck < 0))
+            return false;
+        nextHeightCheck = now + TimeUnit.MINUTES.toNanos(1);
+        return true;
+    }
+
+    private void checkInitialHeight(int height) {
+        Block seed = checkingSeed = cachedHeaders.anchor().cloneAsHeader();
+        // A slow fallback API must not delay another peer's handshake or a stop request.
+        new Thread(() -> {
+            Block checked = null;
+            try {
+                checked = BlockUtil.checkInitialBlock(seed, height);
+            } catch (Exception failure) {
+                log.warn("Could not recheck the initial SPV block", failure);
+            }
+            Block result = checked;
+            executor.submit(() -> {
+                if (checkingSeed != seed) return;
+                checkingSeed = null;
+                if (result == null || !canCheckInitialHeight(height)) return;
+                initialCheck = new MainnetHeaders(result);
+                requestReconnectNow();
+            });
+        }, "SPV height check").start();
+    }
+
+    void verifyRestoredHeaders(Peer peer, MainnetHeaders proof) {
+        executor.submit(() -> {
+            if (!isCurrentPeer(peer) || peer.state != Peer.State.Connecting) return;
+            try {
+                if (peer.initialCheck != null) {
+                    synchronized (PeerManager.this) {
+                        if (proof.tip() != null && proof.firstHeight == peer.initialCheck.firstHeight
+                                && proof.matches(peer.initialCheck.anchor().getBlockHash(), proof.firstHeight)
+                                && canCheckInitialHeight(proof.firstHeight)
+                                && BlockChain.getInstance().correctInitialBlock(cachedHeaders.anchor(),
+                                        proof.anchor(), doneSyncFromSPV())) {
+                            cachedHeaders = proof;
+                            savedRecord = null;
+                            // Discard all outstanding handshakes against the old initial block.
+                            stop();
+                            start();
+                            return;
+                        }
+                    }
+                } else if (cachedHeaders != null && cachedHeaders.needsReplay()) {
+                    proof.saveReplay(AbstractDb.blockProvider);
+                    cachedHeaders = proof;
+                    recoveryCandidates = null;
+                    retryReplay = false;
+                    peer.finishInitialHeaders(proof);
+                    return;
+                }
+            } catch (RuntimeException failure) {
+                log.warn("Could not verify restored wallet headers", failure);
+            }
+            peer.disconnect();
+        });
     }
 
     private void rememberHeaders(Peer peer) {
@@ -225,6 +342,11 @@ public class PeerManager {
             @Override
             public void run() {
                 connected.set(false);
+                checkingSeed = null;
+                initialCheck = null;
+                suggestedHeight = 0;
+                reportingPeer = null;
+                resetPendingRecovery();
                 syncTarget = refreshingStandby = downloadingPeer = null;
                 synchronizing = false;
                 syncStartHeight = 0;
@@ -306,7 +428,7 @@ public class PeerManager {
 
     private synchronized void retryConnection() {
         if (!isRunning() || pendingReconnect != null) return;
-        if (connectedPeers.isEmpty() && !AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+        if (connectedPeers.isEmpty() && checkingSeed == null && !AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
             // The initial restore screen has its own failure notification and retry action.
             AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
             stop();
@@ -327,7 +449,24 @@ public class PeerManager {
         if (pendingReconnect != attempt || !isRunning()) return;
         int before = connectedPeers.size();
         try {
-            restoreHeaders();
+            if (retryReplay && before != 0) return;
+            try {
+                restoreHeaders(attempt);
+            } catch (Exception failure) {
+                synchronized (this) {
+                    if (pendingReconnect != attempt || !isRunning()) return;
+                    log.warn("Could not restore wallet headers", failure);
+                    if (BlockUtil.isTemporaryRecoveryFailure(failure) && AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+                        // Restart with fresh sources on the normal reconnect backoff in finally.
+                        resetPendingRecovery();
+                        return;
+                    }
+                    stop();
+                    AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+                }
+                return;
+            }
+            if (pendingReconnect != attempt || !isRunning()) return;
             log.info("reconnect {},{}", connectedPeers.size(), getMaxPeerConnect());
             if (connectedPeers.size() >= getMaxPeerConnect()) return;
             long now = nanoTime();
@@ -339,14 +478,18 @@ public class PeerManager {
                 // DNS can finish after a manual stop or a network policy change.
                 if (pendingReconnect != attempt || !isRunning() || connectedPeers.size() >= getMaxPeerConnect()) break;
                 if (retryAfter.containsKey(peer.getPeerAddress())) continue;
-                if (connectedPeers.add(peer)) peer.connect();
+                if (connectedPeers.add(peer)) {
+                    peer.initialCheck = initialCheck;
+                    initialCheck = null;
+                    peer.connect();
+                }
             }
             sendPeerCountChangeNotification();
         } finally {
             synchronized (this) {
                 if (pendingReconnect == attempt) {
                     pendingReconnect = null;
-                    if (connectedPeers.size() == before && before < getMaxPeerConnect()) retryConnection();
+                    if (!retryReplay && connectedPeers.size() == before && before < getMaxPeerConnect()) retryConnection();
                 }
             }
         }
@@ -557,6 +700,7 @@ public class PeerManager {
             Peer candidate = relaySearch.candidates.remove();
             if (connectedPeers.contains(candidate)) continue;
             relaySearch.probe = candidate;
+            candidate.initialCheck = null;
             candidate.setRelayProbe(true);
             candidate.connect();
             return;
@@ -601,6 +745,9 @@ public class PeerManager {
                     if (!isCurrentPeer(peer) || peer.state != Peer.State.Connected) return;
                     if (!connected.getAndSet(true)) sendConnectedChangeBroadcast();
                     if (refreshed == null) {
+                        checkingSeed = null;
+                        initialCheck = null;
+                        suggestedHeight = 0;
                         log.info("Peer {} connected", peer.getPeerAddress().getHostAddress());
                         connectFailure = 0;
                         nextRetrySeconds = FIRST_RETRY_SECONDS;
@@ -814,6 +961,13 @@ public class PeerManager {
                 if (alternate == null && connected.getAndSet(false)) {
                     sendConnectedChangeBroadcast();
                 }
+                if (peer.suggestedHeight > 0) {
+                    try {
+                        if (shouldCheckInitialHeight(peer)) checkInitialHeight(suggestedHeight);
+                    } catch (RuntimeException failure) {
+                        log.warn("Could not recheck the initial SPV block", failure);
+                    }
+                }
 
                 sendPeerCountChangeNotification();
 
@@ -835,6 +989,15 @@ public class PeerManager {
                     } else if (alternate != null) {
                         syncWithVerifiedPeer(alternate, false);
                     }
+                }
+                // Let other handshakes prove the candidate before advancing to the next API.
+                if (recoveryCandidates != null && peer.rejectedReplay) {
+                    retryReplay = true;
+                    retryAfter.remove(peer.getPeerAddress());
+                }
+                if (retryReplay) {
+                    if (connectedPeers.isEmpty()) requestReconnectNow();
+                    return;
                 }
                 checkPendingRestore();
                 if (connectFailure >= MaxConnectFailure) {
@@ -1000,6 +1163,7 @@ public class PeerManager {
         if (best == null) return false;
         BlockChain chain = BlockChain.getInstance();
         Block localTip = chain.getLastBlock();
+        MainnetHeaders proof = peer.verifiedHeaders();
         Block parent = localTip;
         int height = parent == null ? 0 : parent.getBlockNo();
         for (Block block : blocks) {
@@ -1011,7 +1175,7 @@ public class PeerManager {
                     // The oldest retained main-chain block can be replayed after its parent was pruned.
                     Block stored = AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash());
                     if (stored == null) {
-                        if (localTip != null && localTip.getBlockNo() >= MainnetHeaders.CHECKPOINT_HEIGHT) {
+                        if (localTip != null && localTip.getBlockNo() >= proof.firstHeight) {
                             block.verifyHeader();
                             peer.requestHeaderCheck();
                         } else {
@@ -1022,7 +1186,6 @@ public class PeerManager {
                     height = stored.getBlockNo() - 1;
                 }
             }
-            MainnetHeaders proof = peer.verifiedHeaders();
             if (!proof.matches(block.getBlockPrev(), height) || !proof.matches(block.getBlockHash(), height + 1)) {
                 block.verifyHeader();
                 peer.requestHeaderCheck();
@@ -1034,7 +1197,7 @@ public class PeerManager {
                 if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
                 return false;
             }
-            if (localTip != null && height + 1 >= MainnetHeaders.CHECKPOINT_HEIGHT && height < localTip.getBlockNo()
+            if (localTip != null && height + 1 >= proof.firstHeight && height < localTip.getBlockNo()
                     && AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash()) == null) {
                 if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
                 return false;

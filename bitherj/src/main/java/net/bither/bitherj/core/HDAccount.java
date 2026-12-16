@@ -1044,7 +1044,9 @@ public class HDAccount extends Address {
 
     public List<Tx> getRecentlyTxsWithConfirmationCntLessThan(int confirmationCnt, int limit) {
         List<Tx> txList = new ArrayList<Tx>();
-        int blockNo = BlockChain.getInstance().getLastBlock().getBlockNo() - confirmationCnt + 1;
+        Block tip = BlockChain.getInstance().getLastBlock();
+        if (tip == null) return txList;
+        int blockNo = tip.getBlockNo() - confirmationCnt + 1;
         for (Tx tx : AbstractDb.hdAccountAddressProvider.getRecentlyTxsByAccount(this.hdSeedId, blockNo, limit)) {
             txList.add(tx);
         }

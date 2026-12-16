@@ -86,7 +86,7 @@ public class BitherUrl {
 
     // bither bitcoin
     public static final String BITHER_Q_GETBLOCK_COUNT_URL = "%sapi/v2/block/count";
-    public static final String BITHER_GET_ONE_SPVBLOCK_API = "%sapi/v2/block/spv/one";
+    public static final String BITHER_GET_ONE_SPVBLOCK_API = "https://" + BITHER_DNS.BITHER_BC_DOMAIN + "/api/v2/block/spv/one";
     public static final String BITHER_Q_MYTRANSACTIONS = "%sapi/v2/address/%s/transaction";
     public static final String BITHER_Q_STATS_DYNAMIC_FEE = "%sapi/v2/stats/dynamic/fee";
     public static final String BITHER_Q_ADDRESSES = "%sapi/v3/address/%s";
@@ -129,12 +129,8 @@ public class BitherUrl {
     public static final String BLOCKCHAIN_INFO_GET_LASTST_BLOCK = BITHER_DNS.BLOCK_CHAIN+"latestblock";
     public static final String BLOCKCHAIN_INFO_GET_SPVBLOCK_API = BITHER_DNS.BLOCK_CHAIN+"block-height/%d?format=json";
 
-    // btc.com Api
-    public static final String BTC_COM_GET_LASTST_BLOCK = BITHER_DNS.BTC_COM_URL + "v3/block/latest";
-    public static final String BTC_COM_GET_SPVBLOCK_API = BITHER_DNS.BTC_COM_URL + "v3/block/%d";
-
     //mempool.space Api
     public static final String MEMPOOL_SPACE_GET_LASTST_BLOCK = BITHER_DNS.MEMPOOL_SPACE_URL + "api/blocks/tip/height";
-    public static final String MEMPOOL_SPACE_GET_SPVBLOCK_API = BITHER_DNS.MEMPOOL_SPACE_URL + "api/v1/blocks/%d";
+    public static final String MEMPOOL_SPACE_GET_SPVBLOCK_API = BITHER_DNS.MEMPOOL_SPACE_URL + "api/blocks/%d";
 
 }

@@ -1975,7 +1975,8 @@ public class Tx extends Message implements Comparable<Tx> {
     }
 
     public int getConfirmationCount() {
-        return Math.max(0, BlockChain.getInstance().getLastBlock().getBlockNo() - getBlockNo() + 1);
+        Block tip = BlockChain.getInstance().getLastBlock();
+        return tip == null ? 0 : Math.max(0, tip.getBlockNo() - getBlockNo() + 1);
     }
 
     public List<byte[]> getUnsignedInHashes() {
