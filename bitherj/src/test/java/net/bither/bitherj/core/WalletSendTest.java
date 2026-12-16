@@ -11,6 +11,8 @@ import net.bither.bitherj.db.IHDAccountProvider;
 import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.exception.TxBuilderException;
 import net.bither.bitherj.qrcode.QRCodeTxTransport;
+import net.bither.bitherj.script.ScriptBuilder;
+import net.bither.bitherj.utils.HDAccountUtils;
 import net.bither.bitherj.utils.Utils;
 
 import org.junit.Test;
@@ -70,6 +72,14 @@ public class WalletSendTest {
     }
 
     @Test public void filteredSweepsCheckTheRecipientAmountAfterFees() throws Exception {
+        checkSweepAmounts(546);
+    }
+
+    @Test public void unfilteredSweepsCheckTheRecipientAmountAfterFees() throws Exception {
+        checkSweepAmounts(0);
+    }
+
+    private void checkSweepAmounts(long skipped) throws Exception {
         ITxProvider saved = AbstractDb.txProvider;
         try {
             AbstractDb.txProvider = provider(ITxProvider.class);
@@ -79,8 +89,10 @@ public class WalletSendTest {
             // One compressed legacy input and one output cost 1,930 sats at 10 sat/vB.
             for (long payment : new long[]{1, 545, 546, 547}) {
                 parents.clear();
-                List<Out> inputs = Arrays.asList(input(546, wallet.address), input(1930 + payment, wallet.address));
-                long balance = 546 + 1930 + payment;
+                List<Out> inputs = new ArrayList<>();
+                if (skipped > 0) inputs.add(input(skipped, wallet.address));
+                inputs.add(input(1930 + payment, wallet.address));
+                long balance = skipped + 1930 + payment;
                 for (boolean hd : new boolean[]{true, false}) {
                     try {
                         Tx tx = hd ? build(inputs, balance, 10)
@@ -160,8 +172,10 @@ public class WalletSendTest {
                 }
             };
             List<byte[]> witnesses = cold.signHashHexes(decoded.getHashList(), decoded.getPathTypeIndexes(), null);
+            List<byte[]> scripts = new ArrayList<>();
             for (int i = 0; i < 2; i++) {
                 DeterministicKey expected = root.deriveSoftened(i).deriveSoftened(3);
+                scripts.add(HDAccountUtils.getRedeemScript(expected.getPubKey()));
                 assertEquals(signing.get(i).getPathType(), decoded.getPathTypeIndexes().get(i).pathType);
                 assertArrayEquals(expected.getPubKey(), account.getSegwitSigningPubKey(signing.get(i)).getPubKey());
                 byte[] hash = tx.getSegwitUnsignedInHashes(expected.getRedeemScript(), tx.getIns().get(i));
@@ -170,6 +184,16 @@ public class WalletSendTest {
                 byte[] signature = Arrays.copyOfRange(witness, 2, 2 + witness[1]);
                 assertTrue(ECKey.verify(hash, TransactionSignature.decodeFromBitcoin(signature, true), expected.getPubKey()));
             }
+            tx.signWithSignatures(scripts);
+            tx.setWitnesses(witnesses);
+            assertTrue(tx.verifySignatures());
+
+            Tx other = build(inputs, 74000, 5);
+            assertNotNull(QRCodeTxTransport.getHDAccountMonitoredUnsignedTx(other, recipient, account));
+            other.signWithSignatures(scripts);
+            other.setWitnesses(witnesses);
+            assertFalse("A previous QR signature must not authorize a different payment", other.verifySignatures());
+
             signing.set(1, new HDAccount.HDAccountAddress(receive.deriveSoftened(3).getPubKey(),
                     AbstractHD.PathType.INTERNAL_BIP49_PATH, 3, true, 1));
             assertNull(QRCodeTxTransport.getHDAccountMonitoredUnsignedTx(tx, recipient, account));
@@ -181,6 +205,70 @@ public class WalletSendTest {
             AbstractDb.hdAccountAddressProvider = hdAddresses;
             AbstractDb.addressProvider = addresses;
         }
+    }
+
+    @Test public void segwitRequiresTheMatchingKeyAndCompleteWitness() throws Exception {
+        ITxProvider saved = AbstractDb.txProvider;
+        try {
+            AbstractDb.txProvider = provider(ITxProvider.class);
+            Tx tx = build(singletonList(input(50000, receive.toSegwitAddress())), 40000, 5);
+            tx.setIsSegwitAddress(true);
+            tx.signWithSignatures(singletonList(HDAccountUtils.getRedeemScript(receive.getPubKey())));
+            assertFalse(tx.verifySignatures());
+            byte[] witness = signWitness(tx, 0, receive);
+            tx.setWitnesses(singletonList(witness));
+            assertTrue(tx.verifySignatures());
+            tx.setTxVer(2);
+            assertFalse(tx.verifySignatures());
+            tx.setTxVer(Tx.TX_VERSION);
+            tx.setTxLockTime(1);
+            assertFalse(tx.verifySignatures());
+            tx.setTxLockTime(Tx.TX_LOCKTIME);
+            tx.setWitnesses(singletonList(signWitness(tx, 0, change)));
+            assertFalse(tx.verifySignatures());
+            tx.signWithSignatures(singletonList(HDAccountUtils.getRedeemScript(change.getPubKey())));
+            assertFalse("The redeem script must match the spent output", tx.verifySignatures());
+            tx.signWithSignatures(singletonList(HDAccountUtils.getRedeemScript(receive.getPubKey())));
+            tx.setWitnesses(singletonList(Arrays.copyOf(witness, witness.length - 1)));
+            assertFalse(tx.verifySignatures());
+            tx.setWitnesses(singletonList(witness));
+            assertTrue(tx.verifySignatures());
+            witness[1 + witness[1]] = 2; // Replace SIGHASH_ALL with SIGHASH_NONE.
+            assertFalse(tx.verifySignatures());
+        } finally {
+            AbstractDb.txProvider = saved;
+        }
+    }
+
+    @Test public void mixedInputsVerifyBothLegacyAndSegwitSignatures() throws Exception {
+        ITxProvider saved = AbstractDb.txProvider;
+        try {
+            AbstractDb.txProvider = provider(ITxProvider.class);
+            Tx tx = build(Arrays.asList(input(50000, receive.toAddress()),
+                    input(50000, change.toSegwitAddress())), 75000, 5);
+            tx.setIsSegwitAddress(true);
+            byte[] hash = tx.getUnsignedInHashes(tx.getIns().get(0));
+            TransactionSignature signature = new TransactionSignature(receive.sign(hash),
+                    TransactionSignature.SigHash.ALL, false);
+            byte[] legacy = ScriptBuilder.createInputScript(signature, receive).getProgram();
+            tx.signWithSignatures(Arrays.asList(legacy, HDAccountUtils.getRedeemScript(change.getPubKey())));
+            byte[] witness = signWitness(tx, 1, change);
+            tx.setWitnesses(Arrays.asList(new byte[]{0}, new byte[]{0}));
+            assertFalse("The second input needs its own witness", tx.verifySignatures());
+            tx.setWitnesses(Arrays.asList(new byte[]{0}, witness));
+            assertTrue(tx.verifySignatures());
+            tx.setIsSigned(true);
+            assertTrue(tx.verifySignatures());
+            legacy[5] ^= 1;
+            assertFalse("A valid witness cannot replace a legacy signature", tx.verifySignatures());
+        } finally {
+            AbstractDb.txProvider = saved;
+        }
+    }
+
+    private byte[] signWitness(Tx tx, int index, DeterministicKey key) {
+        byte[] hash = tx.getSegwitUnsignedInHashes(key.getRedeemScript(), tx.getIns().get(index));
+        return HDAccountUtils.getWitness(key.getPubKey(), HDAccountUtils.getSign(key, hash));
     }
 
     private <T> T provider(Class<T> type) {

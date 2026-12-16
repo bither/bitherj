@@ -69,7 +69,7 @@ public class TxBuilder {
         Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(changeAddress, inputs,
                 prepareSweep(amounts, addresses, balance - getAmount(inputs)), feeBase, isNoPrivKey) : null;
         if (emptyWalletTx != null && TxBuilder.estimationTxSize(inputs, emptyWalletTx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
-            return validateSweep(emptyWalletTx, inputs.size() < unspendOuts.size());
+            return validateSweep(emptyWalletTx);
         } else if (emptyWalletTx != null) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         }
@@ -193,7 +193,7 @@ public class TxBuilder {
         Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(address, changeAddress, unspendTxs,
                 prepareSweep(amounts, addresses, skipped), dynamicFeeBase, isNoPrivKey) : null;
         if (emptyWalletTx != null && TxBuilder.estimationTxSize(emptyWalletTx.getIns().size(), scriptPubKey, emptyWalletTx.getOuts(), address.isCompressed()) <= BitherjSettings.MAX_TX_SIZE) {
-            return validateSweep(emptyWalletTx, skipped > 0);
+            return coin == Coin.BTC ? validateSweep(emptyWalletTx) : emptyWalletTx;
         } else if (emptyWalletTx != null) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         }
@@ -342,8 +342,8 @@ public class TxBuilder {
         return tx;
     }
 
-    private static Tx validateSweep(Tx tx, boolean skippedInputs) throws TxBuilderException {
-        if (skippedInputs && tx.hasDustOut()) {
+    private static Tx validateSweep(Tx tx) throws TxBuilderException {
+        if (tx.hasDustOut()) {
             throw new TxBuilderException(TxBuilderException.ERR_TX_DUST_OUT_CODE);
         }
         return tx;

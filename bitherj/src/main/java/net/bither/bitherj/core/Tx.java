@@ -29,6 +29,7 @@ import net.bither.bitherj.script.Script;
 import net.bither.bitherj.script.ScriptBuilder;
 import net.bither.bitherj.script.ScriptOpCodes;
 import net.bither.bitherj.utils.DateTimeUtils;
+import net.bither.bitherj.utils.HDAccountUtils;
 import net.bither.bitherj.utils.PrivateKeyUtil;
 import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.UnsafeByteArrayOutputStream;
@@ -1293,7 +1294,8 @@ public class Tx extends Message implements Comparable<Tx> {
 
             ByteArrayOutputStream bos = new UnsafeByteArrayOutputStream(length == UNKNOWN_LENGTH
                     ? 256 : length + 4);
-            bitcoinSerialize(bos);
+            // Legacy inputs in mixed transactions always sign the serialization without witnesses.
+            bitcoinSerializeToStream(bos, false);
             // We also have to write a hash type (sigHashType is actually an unsigned char)
             uint32ToByteStreamLE(sigHashType, bos);
             // Note that this is NOT reversed to ensure it will be signed correctly. If it were
@@ -1697,7 +1699,7 @@ public class Tx extends Message implements Comparable<Tx> {
                     bos.write(getBlockHash());
                 }
             }else {
-                uint32ToByteStreamLE(1, bos);
+                uint32ToByteStreamLE(splitCoin == null ? txVer : 1, bos);
             }
 
             bos.write(hashPrevouts);
@@ -1709,7 +1711,7 @@ public class Tx extends Message implements Comparable<Tx> {
             uint64ToByteStreamLE(prevValue, bos);
             uint32ToByteStreamLE(ins.get(inputIndex).getInSequence(), bos);
             bos.write(hashOutputs);
-            uint32ToByteStreamLE(0, bos);
+            uint32ToByteStreamLE(splitCoin == null ? txLockTime : 0, bos);
             if(splitCoin != null && splitCoin.sigHashTypeAsBtgSame()) {
                 uint32ToByteStreamLE(sigHashType,bos);
             }else {
@@ -1724,6 +1726,10 @@ public class Tx extends Message implements Comparable<Tx> {
 
     @Override
     protected void bitcoinSerializeToStream(OutputStream stream) throws IOException {
+        bitcoinSerializeToStream(stream, isSigned && isSegwitAddress);
+    }
+
+    private void bitcoinSerializeToStream(OutputStream stream, boolean includeWitness) throws IOException {
         if (coin != Coin.BCD) {
             uint32ToByteStreamLE(txVer, stream);
         } else {
@@ -1732,7 +1738,7 @@ public class Tx extends Message implements Comparable<Tx> {
                 stream.write(getBlockHash());
             }
         }
-        if (isSigned && isSegwitAddress) {
+        if (includeWitness) {
             stream.write(0);
             stream.write(1);
         }
@@ -1742,7 +1748,7 @@ public class Tx extends Message implements Comparable<Tx> {
         stream.write(new VarInt(outs.size()).encode());
         for (Out out : outs)
             out.bitcoinSerialize(stream);
-        if (isSigned && isSegwitAddress) {
+        if (includeWitness) {
             for (byte[] witness: witnesses) {
                 stream.write(witness);
             }
@@ -2154,30 +2160,43 @@ public class Tx extends Message implements Comparable<Tx> {
 
 
     public boolean verifySignatures() {
-        if (this.isSigned()) {
-            try {
-                for (In in : this.getIns()) {
-                    Script scriptSig = new Script(in.getInSignature());
-                    byte[] pubkey;
-                    if (in.getPrevOutScript() == null || in.getPrevOutScript().length == 0) {
-                        return false;
-                    }
-                    System.out.println("in:" + in.getFromAddress() + "," + in.getInSn());
-                    scriptSig.correctlySpends(this, in.getInSn(), new Script(in.getPrevOutScript
-                            ()), true);
-
+        if (!isSigned()) return false;
+        if (isSegwitAddress && (witnesses == null || witnesses.size() != ins.size())) return false;
+        try {
+            for (In in : getIns()) {
+                if (in.getPrevOutScript() == null || in.getPrevOutScript().length == 0) return false;
+                Script scriptSig = new Script(in.getInSignature());
+                Script prevScript = new Script(in.getPrevOutScript());
+                byte[] witness = isSegwitAddress ? witnesses.get(in.getInSn()) : null;
+                if (coin == Coin.BTC && prevScript.isPayToScriptHash() && scriptSig.isBTInP2SHAddress()) {
+                    if (!verifySegwitWitness(in, witness)) return false;
+                } else if (isSegwitAddress && (witness == null || witness.length != 1 || witness[0] != 0)) {
+                    return false;
                 }
-            } catch (ScriptException ex) {
-                ex.printStackTrace();
-                return false;
-            } catch (Exception ex) {
-                ex.printStackTrace();
-                return false;
+                scriptSig.correctlySpends(this, in.getInSn(), prevScript, true);
             }
             return true;
-        } else {
+        } catch (RuntimeException ex) {
             return false;
         }
+    }
+
+    // BIP49 inputs have two short witness items, a SIGHASH_ALL signature and a compressed key.
+    private boolean verifySegwitWitness(In in, byte[] witness) {
+        if (witness == null || witness.length < 2 || witness[0] != 2) return false;
+        int keyLengthOffset = 2 + (witness[1] & 0xff);
+        if (witness.length != keyLengthOffset + 1 + 33 || witness[keyLengthOffset] != 33) return false;
+        byte[] pubKey = Arrays.copyOfRange(witness, keyLengthOffset + 1, witness.length);
+        if (!ECKey.isPubKeyCanonical(pubKey) ||
+                !Arrays.equals(in.getInSignature(), HDAccountUtils.getRedeemScript(pubKey))) return false;
+
+        TransactionSignature signature = TransactionSignature.decodeFromBitcoin(
+                Arrays.copyOfRange(witness, 2, keyLengthOffset), true);
+        if (signature.sighashFlags != TransactionSignature.calcSigHashValue(TransactionSignature.SigHash.ALL, false)) {
+            return false;
+        }
+        byte[] hash = getSegwitUnsignedInHashes(new ECKey(null, pubKey).getRedeemScript(), in);
+        return ECKey.verify(hash, signature, pubKey);
     }
 
     public boolean hasDustOut() {

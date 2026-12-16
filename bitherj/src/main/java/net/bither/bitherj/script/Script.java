@@ -1561,7 +1561,7 @@ public class Script {
         if (stack.size() == 0)
             throw new ScriptException("Stack empty at end of script execution.");
 
-        if (!txContainingThis.isDetectBcc() && !txContainingThis.isSegwitAddress()) {
+        if (!txContainingThis.isDetectBcc()) {
             if (!castToBool(stack.pollLast()))
                 throw new ScriptException("Script resulted in a non-true stack: " + stack);
         }
