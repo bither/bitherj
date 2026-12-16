@@ -2182,7 +2182,7 @@ public class Tx extends Message implements Comparable<Tx> {
 
     public boolean hasDustOut() {
         for (Out out : this.getOuts()) {
-            if (out.getOutValue() <= Tx.MIN_NONDUST_OUTPUT) {
+            if (out.getOutValue() < Tx.MIN_NONDUST_OUTPUT) {
                 return true;
             }
         }

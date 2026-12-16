@@ -30,6 +30,17 @@ public class SegwitReceiveTest {
     private static final String HASH = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
 
     @Test
+    public void incomingOutputsAtTheSendMinimumAreNotDust() {
+        for (String address : new String[]{P2SH, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"}) {
+            Tx tx = new Tx();
+            tx.addOutput(546, address);
+            assertFalse(tx.hasDustOut());
+            tx.addOutput(545, address);
+            assertTrue(tx.hasDustOut());
+        }
+    }
+
+    @Test
     public void incomingWitnessTxUsesTheSameTxidAsItsStrippedBlockCopy() throws Exception {
         String body = "01" + HASH + "0000000000ffffffff" +
                 "01" + "1027000000000000" + "17" + SCRIPT;
