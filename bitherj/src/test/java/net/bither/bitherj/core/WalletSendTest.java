@@ -6,10 +6,12 @@ import net.bither.bitherj.crypto.hd.DeterministicKey;
 import net.bither.bitherj.crypto.hd.HDKeyDerivation;
 import net.bither.bitherj.db.AbstractDb;
 import net.bither.bitherj.db.IAddressProvider;
+import net.bither.bitherj.db.IBlockProvider;
 import net.bither.bitherj.db.IHDAccountAddressProvider;
 import net.bither.bitherj.db.IHDAccountProvider;
 import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.exception.TxBuilderException;
+import net.bither.bitherj.exception.TxBuilderException.TxBuilderErrorType;
 import net.bither.bitherj.qrcode.QRCodeTxTransport;
 import net.bither.bitherj.script.ScriptBuilder;
 import net.bither.bitherj.utils.HDAccountUtils;
@@ -39,6 +41,7 @@ public class WalletSendTest {
         Out out = parent.addOutput(value, address);
         byte[] hash = new byte[32];
         hash[0] = (byte) parents.size();
+        hash[1] = (byte) (parents.size() >>> 8);
         parent.setTxHash(hash);
         out.setTxHash(hash);
         parents.add(parent);
@@ -53,55 +56,143 @@ public class WalletSendTest {
     private void assertInsufficientAfterFees(List<Out> inputs, long amount) {
         try {
             build(inputs, amount, 10);
-            fail("The remaining inputs cannot cover the requested payment and fee");
+            fail("The inputs cannot cover the requested payment and fee");
         } catch (TxBuilderException expected) {
-            assertEquals(TxBuilderException.TxBuilderErrorType.TxCannotCalculate, expected.type);
+            assertEquals(TxBuilderErrorType.TxNotEnoughFee, expected.type);
         }
     }
 
-    @Test public void skipCostlyMinimumInputsWithoutReducingFixedPayments() throws Exception {
+    @Test public void hdFixedPaymentsKeepMinimumInputsInOrderAtHighFeeRates() throws Exception {
         List<Out> inputs = Arrays.asList(input(546, receive.toAddress()), input(100000, receive.toAddress()));
         Tx fixed = build(inputs, 50000, 10);
-        assertEquals(1, fixed.getIns().size());
+        assertEquals(2, fixed.getIns().size());
+        assertArrayEquals(inputs.get(0).getTxHash(), fixed.getIns().get(0).getPrevTxHash());
         assertEquals(50000, fixed.amountSentToAddress(recipient));
-        assertEquals(47730, fixed.amountSentToAddress(change.toAddress()));
-        assertEquals(98070, build(inputs, 100546, 10).amountSentToAddress(recipient));
+        assertEquals(46786, fixed.amountSentToAddress(change.toAddress()));
         assertEquals(546, build(inputs, 546, 10).amountSentToAddress(recipient));
-        assertEquals(2, build(inputs, 100546, 1).getIns().size());
         assertInsufficientAfterFees(inputs, 100000);
     }
 
-    @Test public void filteredSweepsCheckTheRecipientAmountAfterFees() throws Exception {
-        checkSweepAmounts(546);
-    }
-
-    @Test public void unfilteredSweepsCheckTheRecipientAmountAfterFees() throws Exception {
-        checkSweepAmounts(0);
-    }
-
-    private void checkSweepAmounts(long skipped) throws Exception {
+    @Test public void fixedPaymentsUseEnoughInputsToCoverTheAmountAndFee() throws Exception {
         ITxProvider saved = AbstractDb.txProvider;
         try {
             AbstractDb.txProvider = provider(ITxProvider.class);
             Address wallet = new Address();
             wallet.address = receive.toAddress();
             wallet.pubKey = receive.getPubKey();
-            // One compressed legacy input and one output cost 1,930 sats at 10 sat/vB.
+            List<Out> inputs = Arrays.asList(input(10000, wallet.address),
+                    input(10000, wallet.address), input(546, wallet.address));
+            for (boolean monitored : new boolean[]{false, true}) {
+                for (boolean hd : new boolean[]{false, true}) {
+                    Tx fixed = fixedPayment(wallet, inputs, 18000, hd, monitored);
+                    assertEquals(2, fixed.getIns().size());
+                    assertEquals(18000, fixed.amountSentToAddress(recipient));
+
+                    // With the third input there is no change output. 491 vB at 4 sat/vB fits exactly.
+                    Tx exact = fixedPayment(wallet, inputs, 18582, hd, monitored);
+                    assertEquals(3, exact.getIns().size());
+                    assertArrayEquals(inputs.get(2).getTxHash(), exact.getIns().get(2).getPrevTxHash());
+                    assertEquals(1, exact.getOuts().size());
+                    assertEquals(18582, exact.amountSentToAddress(recipient));
+                    assertEquals(1964, exact.getFee());
+
+                    for (long amount : new long[]{18583, 20000, 20200, 20547}) {
+                        try {
+                            fixedPayment(wallet, inputs, amount, hd, monitored);
+                            fail("An underfunded payment must not reduce the recipient amount");
+                        } catch (TxBuilderException e) {
+                            assertEquals(amount > 20546 ? TxBuilderErrorType.TxNotEnoughMoney
+                                    : TxBuilderErrorType.TxNotEnoughFee, e.type);
+                        }
+                    }
+                }
+            }
+            assertEquals(3, parents.size());
+        } finally {
+            AbstractDb.txProvider = saved;
+        }
+    }
+
+    private Tx fixedPayment(Address wallet, List<Out> inputs, long amount, boolean hd,
+                            boolean monitored) throws TxBuilderException {
+        return hd ? TxBuilder.getInstance().buildTxFromAllAddress(inputs, change.toAddress(),
+                singletonList(amount), singletonList(recipient), 4000L, monitored)
+                : wallet.buildTx(amount, recipient, wallet.address, 4000L, monitored);
+    }
+
+    @Test public void sweepsCountAllInputsAgainstTheSizeLimit() {
+        List<Out> inputs = new ArrayList<>();
+        inputs.add(input(10000, receive.toAddress()));
+        inputs.add(input(10000, receive.toAddress()));
+        for (int i = 0; i < 670; i++) inputs.add(input(546, receive.toAddress()));
+        try {
+            build(inputs, TxBuilder.getAmount(inputs), 1);
+            fail("A sweep using all inputs exceeds the size limit");
+        } catch (TxBuilderException e) {
+            assertEquals(TxBuilderErrorType.TxMaxSize, e.type);
+        }
+    }
+
+    @Test public void insufficientFeesAreDistinctFromOtherFailures() {
+        List<Out> inputs = singletonList(input(10000, receive.toAddress()));
+        assertInsufficientAfterFees(inputs, 9900);
+        assertInsufficientAfterFees(singletonList(input(1930, receive.toAddress())), 1930);
+        assertEquals(TxBuilderErrorType.TxCannotCalculate, new TxBuilderException().type);
+    }
+
+    @Test public void splitPaymentsDistinguishFeeShortfallsFromMissingInputs() throws Exception {
+        for (long balance : new long[]{0, 546, 100000}) {
+            List<Out> inputs = new ArrayList<>();
+            if (balance > 0) inputs.add(input(balance, receive.toAddress()));
+            try {
+                List<Tx> txs = TxBuilder.getInstance().buildSplitCoinTxsFromAllAddress(inputs,
+                        change.toAddress(), singletonList(balance), singletonList(recipient),
+                        SplitCoin.BCC, false);
+                assertEquals(100000, balance);
+                assertEquals(1, txs.size());
+            } catch (TxBuilderException e) {
+                assertTrue(balance < 100000);
+                assertEquals(balance == 0 ? TxBuilderErrorType.TxCannotCalculate
+                        : TxBuilderErrorType.TxNotEnoughFee, e.type);
+            }
+        }
+    }
+
+    @Test public void sweepsWithSmallInputsCheckTheRecipientAmountAfterFees() throws Exception {
+        checkSweepAmounts(546);
+        checkSweepAmounts(1000);
+    }
+
+    @Test public void singleInputSweepsCheckTheRecipientAmountAfterFees() throws Exception {
+        checkSweepAmounts(0);
+    }
+
+    private void checkSweepAmounts(long smallInput) throws Exception {
+        ITxProvider saved = AbstractDb.txProvider;
+        try {
+            AbstractDb.txProvider = provider(ITxProvider.class);
+            Address wallet = new Address();
+            wallet.address = receive.toAddress();
+            wallet.pubKey = receive.getPubKey();
+            // One or two legacy inputs and a single output at 10 sat/vB.
+            long fee = smallInput == 0 ? 1930 : 3420;
             for (long payment : new long[]{1, 545, 546, 547}) {
                 parents.clear();
                 List<Out> inputs = new ArrayList<>();
-                if (skipped > 0) inputs.add(input(skipped, wallet.address));
-                inputs.add(input(1930 + payment, wallet.address));
-                long balance = skipped + 1930 + payment;
+                long balance = fee + payment;
+                if (smallInput > 0) inputs.add(input(smallInput, wallet.address));
+                inputs.add(input(balance - smallInput, wallet.address));
                 for (boolean hd : new boolean[]{true, false}) {
                     try {
                         Tx tx = hd ? build(inputs, balance, 10)
                                 : wallet.buildTx(balance, recipient, wallet.address, 10000L, false);
                         assertTrue(payment >= 546);
+                        assertEquals(inputs.size(), tx.getIns().size());
                         assertEquals(payment, tx.amountSentToAddress(recipient));
+                        assertEquals(fee, tx.getFee());
                     } catch (TxBuilderException e) {
                         assertTrue(payment < 546);
-                        assertEquals(TxBuilderException.TxBuilderErrorType.TxDustOut, e.type);
+                        assertEquals(TxBuilderErrorType.TxDustOut, e.type);
                     }
                 }
             }
@@ -110,37 +201,113 @@ public class WalletSendTest {
         }
     }
 
-    @Test public void minimumOnlyBalanceCanWaitForALowerRate() throws Exception {
-        List<Out> inputs = Arrays.asList(input(546, receive.toAddress()), input(546, receive.toAddress()));
-        assertEquals(546, build(inputs, 1092, 1).amountSentToAddress(recipient));
-        assertInsufficientAfterFees(inputs, 1092);
-    }
-
-    @Test public void minimumInputsUseTheirOwnScriptSize() throws Exception {
-        List<Out> inputs = Arrays.asList(input(546, receive.toAddress()),
-                input(546, receive.toSegwitAddress()), input(100000, receive.toAddress()));
-        Tx tx = build(inputs, 101092, 5);
-        assertEquals(2, tx.getIns().size());
-        assertArrayEquals(inputs.get(1).getTxHash(), tx.getIns().get(0).getPrevTxHash());
-        assertEquals(1, build(inputs, 101092, 6).getIns().size());
-    }
-
-    @Test public void ordinaryAddressAlsoLeavesCostlyMinimumInputsUnspent() throws Exception {
+    @Test public void sweepsMustUseAllInputsOrFailIfFeesExceedTheBalance() throws Exception {
         ITxProvider saved = AbstractDb.txProvider;
         try {
             AbstractDb.txProvider = provider(ITxProvider.class);
             Address wallet = new Address();
             wallet.address = receive.toAddress();
             wallet.pubKey = receive.getPubKey();
-            input(546, wallet.address);
-            input(100000, wallet.address);
+            List<Out> inputs = new ArrayList<>();
+            inputs.add(input(10000, wallet.address));
+            inputs.add(input(546, wallet.address));
+            for (int i = 0; i < 15; i++) inputs.add(input(1000, wallet.address));
+
+            // All 17 inputs cost 25,770 sats at 10 sat/vB. A partial sweep would fit.
+            assertInsufficientAfterFees(inputs, 25546);
+            try {
+                wallet.buildTx(25546, recipient, wallet.address, 10000L, false);
+                fail("A sweep must not leave small inputs behind");
+            } catch (TxBuilderException e) {
+                assertEquals(TxBuilderErrorType.TxNotEnoughFee, e.type);
+            }
+            for (Tx tx : Arrays.asList(build(inputs, 25546, 1),
+                    wallet.buildTx(25546, recipient, wallet.address, 1000L, false))) {
+                assertEquals(17, tx.getIns().size());
+                assertEquals(1, tx.getOuts().size());
+                assertEquals(2577, tx.getFee());
+                assertEquals(22969, tx.amountSentToAddress(recipient));
+            }
+        } finally {
+            AbstractDb.txProvider = saved;
+        }
+    }
+
+    @Test public void monitoredSweepCanAdjustTheFeeWithoutRecursing() throws Exception {
+        List<Out> inputs = new ArrayList<>();
+        for (int i = 0; i < 19; i++) inputs.add(input(100000, receive.toAddress()));
+        inputs.add(input(546, receive.toAddress()));
+        Tx tx = build(inputs, 1900546, 500);
+        assertEquals(20, tx.getIns().size());
+        // The QR format requires 6,087 adjustments of 10 sats for this fee.
+        assertEquals(3024, tx.getEstimationTxSize());
+        assertEquals(1900546 - 1572870, tx.amountSentToAddress(recipient));
+    }
+
+    @Test public void hdFixedPaymentStopsOnceTheAmountAndFeeAreCovered() throws Exception {
+        List<Out> inputs = Arrays.asList(input(1000, receive.toAddress()),
+                input(100000, receive.toAddress()), input(546, receive.toAddress()));
+        Tx tx = build(inputs, 50000, 10);
+        assertEquals(2, tx.getIns().size());
+        assertArrayEquals(inputs.get(0).getTxHash(), tx.getIns().get(0).getPrevTxHash());
+        assertArrayEquals(inputs.get(1).getTxHash(), tx.getIns().get(1).getPrevTxHash());
+        assertEquals(50000, tx.amountSentToAddress(recipient));
+        assertEquals(47240, tx.amountSentToAddress(change.toAddress()));
+    }
+
+    @Test public void minimumOnlyBalanceCanWaitForALowerRate() throws Exception {
+        List<Out> inputs = Arrays.asList(input(546, receive.toAddress()), input(546, receive.toAddress()));
+        assertEquals(546, build(inputs, 1092, 1).amountSentToAddress(recipient));
+        assertInsufficientAfterFees(inputs, 1092);
+    }
+
+    @Test public void hdFixedPaymentsKeepBothLegacyAndSegwitMinimumInputs() throws Exception {
+        List<Out> inputs = Arrays.asList(input(546, receive.toAddress()),
+                input(546, receive.toSegwitAddress()), input(100000, receive.toAddress()));
+        for (long rate : new long[]{5, 6}) {
+            Tx tx = build(inputs, 50000, rate);
+            assertEquals(3, tx.getIns().size());
+            assertArrayEquals(inputs.get(0).getTxHash(), tx.getIns().get(0).getPrevTxHash());
+            assertArrayEquals(inputs.get(1).getTxHash(), tx.getIns().get(1).getPrevTxHash());
+        }
+        Tx sweep = build(inputs, 101092, 5);
+        assertEquals(3, sweep.getIns().size());
+        assertEquals(98922, sweep.amountSentToAddress(recipient));
+    }
+
+    @Test public void ordinaryAddressSelectsByCoinDepthAndSweepsAllInputs() throws Exception {
+        ITxProvider saved = AbstractDb.txProvider;
+        IBlockProvider blocks = AbstractDb.blockProvider;
+        AbstractDb.blockProvider = provider(IBlockProvider.class);
+        BlockChain chain = BlockChain.getInstance();
+        Block savedTip = chain.getLastBlock();
+        try {
+            chain.lastBlock = new Block();
+            chain.lastBlock.setBlockNo(1000);
+            AbstractDb.txProvider = provider(ITxProvider.class);
+            Address wallet = new Address();
+            wallet.address = receive.toAddress();
+            wallet.pubKey = receive.getPubKey();
+            Out large = input(100000, wallet.address);
+            Out small = input(546, wallet.address);
+            large.setCoinDepth(1000 * large.getOutValue());
+            small.setCoinDepth(500 * small.getOutValue());
             Tx tx = wallet.buildTx(100546, recipient, wallet.address, 10000L, false);
-            assertEquals(1, tx.getIns().size());
-            assertEquals(98070, tx.amountSentToAddress(recipient));
-            assertEquals(50000, wallet.buildTx(50000, recipient, wallet.address, 10000L, false)
-                    .amountSentToAddress(recipient));
+            assertEquals(2, tx.getIns().size());
+            assertEquals(97126, tx.amountSentToAddress(recipient));
+            assertEquals(3420, tx.getFee());
+            Tx fixed = wallet.buildTx(50000, recipient, wallet.address, 10000L, false);
+            assertEquals(2, fixed.getIns().size());
+            assertArrayEquals(small.getTxHash(), fixed.getIns().get(0).getPrevTxHash());
+            assertEquals(50000, fixed.amountSentToAddress(recipient));
+            small.setCoinDepth(1000 * small.getOutValue());
+            Tx sameAge = wallet.buildTx(50000, recipient, wallet.address, 10000L, false);
+            assertEquals(1, sameAge.getIns().size());
+            assertArrayEquals(large.getTxHash(), sameAge.getIns().get(0).getPrevTxHash());
             assertEquals(2, parents.size());
         } finally {
+            chain.lastBlock = savedTip;
+            AbstractDb.blockProvider = blocks;
             AbstractDb.txProvider = saved;
         }
     }
@@ -274,6 +441,7 @@ public class WalletSendTest {
     private <T> T provider(Class<T> type) {
         return type.cast(Proxy.newProxyInstance(type.getClassLoader(), new Class[]{type}, (proxy, method, args) -> {
             switch (method.getName()) {
+                case "cleanOldBlock": case "getLastBlock": case "getLastOrphanBlock": return null;
                 case "getUnspendTxWithAddress": return parents;
                 case "getTxPreOut": return parents.get(((byte[]) args[0])[0]).getOuts().get(0);
                 case "getTxDetailByTxHash": return parents.get(((byte[]) args[0])[0]);

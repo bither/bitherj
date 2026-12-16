@@ -24,9 +24,10 @@ public class TxBuilderException extends Exception {
     public static final int ERR_TX_WAIT_CONFIRM_CODE = 2003;
     public static final int ERR_TX_CAN_NOT_CALCULATE_CODE = 2004;
     public static final int ERR_REACH_MAX_TX_SIZE_LIMIT_CODE = 2005;
+    public static final int ERR_TX_NOT_ENOUGH_FEE_CODE = 2006;
 
     public static enum TxBuilderErrorType {
-        TxCannotCalculate, TxDustOut, TxNotEnoughMoney, TxWaitConfirm, TxMaxSize;
+        TxCannotCalculate, TxDustOut, TxNotEnoughMoney, TxWaitConfirm, TxMaxSize, TxNotEnoughFee;
 
         private String format;
 
@@ -40,6 +41,8 @@ public class TxBuilderException extends Exception {
                     return TxWaitConfirm;
                 case ERR_REACH_MAX_TX_SIZE_LIMIT_CODE:
                     return TxMaxSize;
+                case ERR_TX_NOT_ENOUGH_FEE_CODE:
+                    return TxNotEnoughFee;
                 default:
                     return TxCannotCalculate;
             }

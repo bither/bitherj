@@ -34,7 +34,6 @@ import java.util.List;
 public class TxBuilder {
     private static TxBuilder uniqueInstance = new TxBuilder();
     protected static long TX_FREE_MIN_PRIORITY = 57600000l;
-    private static final int TX_OVERHEAD = 10;
 
     private TxBuilderProtocol emptyWallet = new TxBuilderEmptyWallet();
     private List<TxBuilderProtocol> txBuilders = new ArrayList<TxBuilderProtocol>();
@@ -59,19 +58,10 @@ public class TxBuilder {
             throw new TxBuilderException.TxBuilderNotEnoughMoneyException(value - balance);
         }
 
-        long feeBase = dynamicFeeBase != null ? dynamicFeeBase : Utils.getFeeBase();
-        List<Out> inputs = new ArrayList<>(unspendOuts.size());
-        for (Out out : unspendOuts) {
-            if (out.getOutValue() == Tx.MIN_NONDUST_OUTPUT && costsMoreThanMinimum(
-                    estimationTxSize(Collections.singletonList(out), 0), feeBase)) continue;
-            inputs.add(out);
-        }
-        Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(changeAddress, inputs,
-                prepareSweep(amounts, addresses, balance - getAmount(inputs)), feeBase, isNoPrivKey) : null;
-        if (emptyWalletTx != null && TxBuilder.estimationTxSize(inputs, emptyWalletTx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
-            return validateSweep(emptyWalletTx);
-        } else if (emptyWalletTx != null) {
-            throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
+        if (value == balance) {
+            Tx sweep = emptyWallet.buildTx(changeAddress, unspendOuts,
+                    prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
+            return validateSweep(sweep, Coin.BTC);
         }
 
         for (long amount : amounts) {
@@ -83,9 +73,9 @@ public class TxBuilder {
         boolean mayMaxTxSize = false;
         List<Tx> txs = new ArrayList<Tx>();
         for (TxBuilderProtocol builder : this.txBuilders) {
-            Tx tx = builder.buildTx(changeAddress, inputs, prepareTx(amounts, addresses), feeBase, isNoPrivKey);
+            Tx tx = builder.buildTx(changeAddress, unspendOuts, prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
             // note: need all unspent out is pay-to-pubkey-hash
-            if (tx != null && TxBuilder.estimationTxSize(inputs, tx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
+            if (tx != null && TxBuilder.estimationTxSize(unspendOuts, tx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
                 txs.add(tx);
             } else if (tx != null) {
                 mayMaxTxSize = true;
@@ -97,7 +87,7 @@ public class TxBuilder {
         } else if (mayMaxTxSize) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         } else {
-            throw new TxBuilderException();
+            throw new TxBuilderException(TxBuilderException.ERR_TX_NOT_ENOUGH_FEE_CODE);
         }
     }
 
@@ -112,10 +102,7 @@ public class TxBuilder {
         }
 
         List<Tx> emptyWalletTxs = getEmptyWalletTxs(addresses, changeAddress, unspendOuts, 1, splitCoin, isNoPrivKey);
-        if (emptyWalletTxs == null || emptyWalletTxs.size() == 0) {
-            throw new TxBuilderException();
-        }
-        return emptyWalletTxs;
+        return validateSplitResult(emptyWalletTxs, unspendOuts);
     }
 
     private List<Tx> getEmptyWalletTxs(List<String> addresses, String changeAddress, List<Out> unspendOuts, int splitNumber, SplitCoin splitCoin, boolean isNoPrivKey) {
@@ -176,26 +163,11 @@ public class TxBuilder {
             throw new TxBuilderException.TxBuilderWaitConfirmException(TxBuilder.getAmount(canNotSpendOuts));
         }
 
-        long skipped = 0;
-        if (coin == Coin.BTC) {
-            if (dynamicFeeBase == null) dynamicFeeBase = Utils.getFeeBase();
-            List<Tx> inputs = new ArrayList<>(unspendTxs.size());
-            for (Tx tx : unspendTxs) {
-                if (tx.getOuts().get(0).getOutValue() == Tx.MIN_NONDUST_OUTPUT && costsMoreThanMinimum(
-                        estimationTxSize(1, scriptPubKey, Collections.<Out>emptyList(), address.isCompressed()), dynamicFeeBase)) {
-                    skipped += Tx.MIN_NONDUST_OUTPUT;
-                } else {
-                    inputs.add(tx);
-                }
-            }
-            unspendTxs = inputs;
-        }
-        Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(address, changeAddress, unspendTxs,
-                prepareSweep(amounts, addresses, skipped), dynamicFeeBase, isNoPrivKey) : null;
-        if (emptyWalletTx != null && TxBuilder.estimationTxSize(emptyWalletTx.getIns().size(), scriptPubKey, emptyWalletTx.getOuts(), address.isCompressed()) <= BitherjSettings.MAX_TX_SIZE) {
-            return coin == Coin.BTC ? validateSweep(emptyWalletTx) : emptyWalletTx;
-        } else if (emptyWalletTx != null) {
-            throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
+        if (value == balance) {
+            Tx sweep = emptyWallet.buildTx(address, changeAddress, unspendTxs,
+                    prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
+            // Preserve the default builder fallback for fork coins.
+            if (coin == Coin.BTC || sweep != null) return validateSweep(sweep, coin);
         }
 
         for (long amount : amounts) {
@@ -220,7 +192,7 @@ public class TxBuilder {
         } else if (mayMaxTxSize) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         } else {
-            throw new TxBuilderException();
+            throw new TxBuilderException(TxBuilderException.ERR_TX_NOT_ENOUGH_FEE_CODE);
         }
     }
 
@@ -253,10 +225,7 @@ public class TxBuilder {
         }
 
         List<Tx> txs = getEmptyWalletTxs(address, changeAddress, unspendTxs, addresses, scriptPubKey, 1, splitCoin.getCoin(), isNoPrivKey);
-        if (txs == null || txs.size() == 0) {
-            throw new TxBuilderException();
-        }
-        return txs;
+        return validateSplitResult(txs, unspendTxs);
     }
 
     public List<Tx> buildBccTx(Address address, String changeAddress, List<Long> amounts, List<String> addresses, List<Out> unspendOuts) throws TxBuilderException {
@@ -276,8 +245,14 @@ public class TxBuilder {
         }
 
         List<Tx> txs = getEmptyWalletBCCTxs(address, changeAddress, unspendOuts, addresses, scriptPubKey, 1);
-        if (txs == null || txs.size() == 0) {
-            throw new TxBuilderException();
+        return validateSplitResult(txs, unspendOuts);
+    }
+
+    private static List<Tx> validateSplitResult(List<Tx> txs, List<?> inputs) throws TxBuilderException {
+        if (txs == null || inputs.isEmpty()) throw new TxBuilderException();
+        // Each split spends its own full input amount. An empty result means none covered the fee.
+        if (txs.isEmpty()) {
+            throw new TxBuilderException(TxBuilderException.ERR_TX_NOT_ENOUGH_FEE_CODE);
         }
         return txs;
     }
@@ -327,23 +302,12 @@ public class TxBuilder {
         return emptyWalletTxs;
     }
 
-    private static boolean costsMoreThanMinimum(int oneInputSize, long feeBase) {
-        return Math.round((oneInputSize - TX_OVERHEAD) * feeBase / 1000.0) > Tx.MIN_NONDUST_OUTPUT;
-    }
-
-    // Only a request for the original full balance may reduce a recipient's amount.
-    private static Tx prepareSweep(List<Long> amounts, List<String> addresses, long skipped) throws TxBuilderException {
-        Tx tx = prepareTx(amounts, addresses);
-        if (skipped > 0) {
-            Out last = tx.getOuts().get(tx.getOuts().size() - 1);
-            if (last.getOutValue() <= skipped) throw new TxBuilderException();
-            last.setOutValue(last.getOutValue() - skipped);
+    private static Tx validateSweep(Tx tx, Coin coin) throws TxBuilderException {
+        if (tx == null) throw new TxBuilderException(TxBuilderException.ERR_TX_NOT_ENOUGH_FEE_CODE);
+        if (tx.getEstimationTxSize() > BitherjSettings.MAX_TX_SIZE) {
+            throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         }
-        return tx;
-    }
-
-    private static Tx validateSweep(Tx tx) throws TxBuilderException {
-        if (tx.hasDustOut()) {
+        if (coin == Coin.BTC && tx.hasDustOut()) {
             throw new TxBuilderException(TxBuilderException.ERR_TX_DUST_OUT_CODE);
         }
         return tx;
@@ -358,7 +322,7 @@ public class TxBuilder {
     }
 
     static int estimationTxSize(List<Out> selectUnspentOuts, int outCount) {
-        int size = TX_OVERHEAD;
+        int size = 10;
         int p2shCount = 0;
         for (Out out : selectUnspentOuts) {
             size += 149;
@@ -379,7 +343,7 @@ public class TxBuilder {
     }
 
     static int estimationTxSize(int inCount, Script scriptPubKey, List<Out> outs, boolean isCompressed) {
-        int size = TX_OVERHEAD;
+        int size = 8 + 2;
 
         Script redeemScript = null;
         if (scriptPubKey.isMultiSigRedeem()) {
@@ -645,12 +609,12 @@ class TxBuilderDefault implements TxBuilderProtocol {
 
         List<Out> outs = TxBuilder.getUnspendOuts(unspendTxs);
 
+        final Block tip = outs.size() > 1 && AbstractDb.blockProvider != null
+                ? BlockChain.getInstance().getLastBlock() : null;
         Collections.sort(outs, new Comparator<Out>() {
             public int compare(Out out1, Out out2) {
-                int depth1 = 0;
-                int depth2 = 0;
-                long coinDepth1 = BlockChain.getInstance().lastBlock.getBlockNo() * out1.getOutValue() - out1.getCoinDepth() + out1.getOutValue();
-                long coinDepth2 = BlockChain.getInstance().lastBlock.getBlockNo() * out2.getOutValue() - out2.getCoinDepth() + out2.getOutValue();
+                long coinDepth1 = tip == null ? 0 : tip.getBlockNo() * out1.getOutValue() - out1.getCoinDepth() + out1.getOutValue();
+                long coinDepth2 = tip == null ? 0 : tip.getBlockNo() * out2.getOutValue() - out2.getCoinDepth() + out2.getOutValue();
                 if (coinDepth1 != coinDepth2) {
                     if (coinDepth2 > coinDepth1)
                         return 1;
