@@ -952,6 +952,19 @@ public class HDAccount extends Address {
         return AbstractDb.hdAccountAddressProvider.getSigningAddressesForInputs(this.hdSeedId, inputs);
     }
 
+    public DeterministicKey getSegwitSigningPubKey(HDAccountAddress address) {
+        AbstractHD.PathType path = address.getPathType();
+        byte[] root = path.isExternal() ? getExternalPub(path) : getInternalPub(path);
+        if (root == null || root.length != 65) return null;
+        try {
+            DeterministicKey key = HDKeyDerivation.createMasterPubKeyFromExtendedBytes(root)
+                    .deriveSoftened(address.getIndex());
+            return key.toSegwitAddress().equals(address.getAddress()) ? key : null;
+        } catch (IllegalArgumentException e) {
+            return null;
+        }
+    }
+
     public boolean isSendFromMe(List<String> addresses) {
         List<HDAccountAddress> hdAccountAddressList = getAddressFromIn(addresses);
         return hdAccountAddressList.size() > 0;

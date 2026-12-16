@@ -34,6 +34,7 @@ import java.util.List;
 public class TxBuilder {
     private static TxBuilder uniqueInstance = new TxBuilder();
     protected static long TX_FREE_MIN_PRIORITY = 57600000l;
+    private static final int TX_OVERHEAD = 10;
 
     private TxBuilderProtocol emptyWallet = new TxBuilderEmptyWallet();
     private List<TxBuilderProtocol> txBuilders = new ArrayList<TxBuilderProtocol>();
@@ -53,13 +54,22 @@ public class TxBuilder {
             value += amount;
         }
 
-        if (value > getAmount(unspendOuts)) {
-            throw new TxBuilderException.TxBuilderNotEnoughMoneyException(value - TxBuilder.getAmount(unspendOuts));
+        long balance = getAmount(unspendOuts);
+        if (value > balance) {
+            throw new TxBuilderException.TxBuilderNotEnoughMoneyException(value - balance);
         }
 
-        Tx emptyWalletTx = emptyWallet.buildTx(changeAddress, unspendOuts, prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
-        if (emptyWalletTx != null && TxBuilder.estimationTxSize(unspendOuts, emptyWalletTx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
-            return emptyWalletTx;
+        long feeBase = dynamicFeeBase != null ? dynamicFeeBase : Utils.getFeeBase();
+        List<Out> inputs = new ArrayList<>(unspendOuts.size());
+        for (Out out : unspendOuts) {
+            if (out.getOutValue() == Tx.MIN_NONDUST_OUTPUT && costsMoreThanMinimum(
+                    estimationTxSize(Collections.singletonList(out), 0), feeBase)) continue;
+            inputs.add(out);
+        }
+        Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(changeAddress, inputs,
+                prepareSweep(amounts, addresses, balance - getAmount(inputs)), feeBase, isNoPrivKey) : null;
+        if (emptyWalletTx != null && TxBuilder.estimationTxSize(inputs, emptyWalletTx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
+            return validateSweep(emptyWalletTx, inputs.size() < unspendOuts.size());
         } else if (emptyWalletTx != null) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         }
@@ -73,9 +83,9 @@ public class TxBuilder {
         boolean mayMaxTxSize = false;
         List<Tx> txs = new ArrayList<Tx>();
         for (TxBuilderProtocol builder : this.txBuilders) {
-            Tx tx = builder.buildTx(changeAddress, unspendOuts, prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
+            Tx tx = builder.buildTx(changeAddress, inputs, prepareTx(amounts, addresses), feeBase, isNoPrivKey);
             // note: need all unspent out is pay-to-pubkey-hash
-            if (tx != null && TxBuilder.estimationTxSize(unspendOuts, tx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
+            if (tx != null && TxBuilder.estimationTxSize(inputs, tx.getOuts().size()) <= BitherjSettings.MAX_TX_SIZE) {
                 txs.add(tx);
             } else if (tx != null) {
                 mayMaxTxSize = true;
@@ -156,18 +166,34 @@ public class TxBuilder {
         }
         List<Out> canSpendOuts = getCanSpendOuts(unspendTxs);
         List<Out> canNotSpendOuts = getCanNotSpendOuts(unspendTxs);
-        if (value > getAmount(unspendOuts)) {
-            throw new TxBuilderException.TxBuilderNotEnoughMoneyException(value - TxBuilder.getAmount(unspendOuts));
+        long balance = getAmount(unspendOuts);
+        if (value > balance) {
+            throw new TxBuilderException.TxBuilderNotEnoughMoneyException(value - balance);
         } else if (value > getAmount(canSpendOuts)) {
             throw new TxBuilderException.TxBuilderWaitConfirmException(TxBuilder.getAmount(canNotSpendOuts));
-        } else if (value == TxBuilder.getAmount(unspendOuts) && TxBuilder.getAmount(canNotSpendOuts) != 0) {
+        } else if (value == balance && TxBuilder.getAmount(canNotSpendOuts) != 0) {
             // there is some unconfirm tx, it will not empty wallet
             throw new TxBuilderException.TxBuilderWaitConfirmException(TxBuilder.getAmount(canNotSpendOuts));
         }
 
-        Tx emptyWalletTx = emptyWallet.buildTx(address, changeAddress, unspendTxs, prepareTx(amounts, addresses), dynamicFeeBase, isNoPrivKey);
+        long skipped = 0;
+        if (coin == Coin.BTC) {
+            if (dynamicFeeBase == null) dynamicFeeBase = Utils.getFeeBase();
+            List<Tx> inputs = new ArrayList<>(unspendTxs.size());
+            for (Tx tx : unspendTxs) {
+                if (tx.getOuts().get(0).getOutValue() == Tx.MIN_NONDUST_OUTPUT && costsMoreThanMinimum(
+                        estimationTxSize(1, scriptPubKey, Collections.<Out>emptyList(), address.isCompressed()), dynamicFeeBase)) {
+                    skipped += Tx.MIN_NONDUST_OUTPUT;
+                } else {
+                    inputs.add(tx);
+                }
+            }
+            unspendTxs = inputs;
+        }
+        Tx emptyWalletTx = value == balance ? emptyWallet.buildTx(address, changeAddress, unspendTxs,
+                prepareSweep(amounts, addresses, skipped), dynamicFeeBase, isNoPrivKey) : null;
         if (emptyWalletTx != null && TxBuilder.estimationTxSize(emptyWalletTx.getIns().size(), scriptPubKey, emptyWalletTx.getOuts(), address.isCompressed()) <= BitherjSettings.MAX_TX_SIZE) {
-            return emptyWalletTx;
+            return validateSweep(emptyWalletTx, skipped > 0);
         } else if (emptyWalletTx != null) {
             throw new TxBuilderException(TxBuilderException.ERR_REACH_MAX_TX_SIZE_LIMIT_CODE);
         }
@@ -301,6 +327,28 @@ public class TxBuilder {
         return emptyWalletTxs;
     }
 
+    private static boolean costsMoreThanMinimum(int oneInputSize, long feeBase) {
+        return Math.round((oneInputSize - TX_OVERHEAD) * feeBase / 1000.0) > Tx.MIN_NONDUST_OUTPUT;
+    }
+
+    // Only a request for the original full balance may reduce a recipient's amount.
+    private static Tx prepareSweep(List<Long> amounts, List<String> addresses, long skipped) throws TxBuilderException {
+        Tx tx = prepareTx(amounts, addresses);
+        if (skipped > 0) {
+            Out last = tx.getOuts().get(tx.getOuts().size() - 1);
+            if (last.getOutValue() <= skipped) throw new TxBuilderException();
+            last.setOutValue(last.getOutValue() - skipped);
+        }
+        return tx;
+    }
+
+    private static Tx validateSweep(Tx tx, boolean skippedInputs) throws TxBuilderException {
+        if (skippedInputs && tx.hasDustOut()) {
+            throw new TxBuilderException(TxBuilderException.ERR_TX_DUST_OUT_CODE);
+        }
+        return tx;
+    }
+
     static Tx prepareTx(List<Long> amounts, List<String> addresses) {
         Tx tx = new Tx();
         for (int i = 0; i < amounts.size(); i++) {
@@ -310,7 +358,7 @@ public class TxBuilder {
     }
 
     static int estimationTxSize(List<Out> selectUnspentOuts, int outCount) {
-        int size = 10;
+        int size = TX_OVERHEAD;
         int p2shCount = 0;
         for (Out out : selectUnspentOuts) {
             size += 149;
@@ -331,7 +379,7 @@ public class TxBuilder {
     }
 
     static int estimationTxSize(int inCount, Script scriptPubKey, List<Out> outs, boolean isCompressed) {
-        int size = 8 + 2;
+        int size = TX_OVERHEAD;
 
         Script redeemScript = null;
         if (scriptPubKey.isMultiSigRedeem()) {

@@ -29,7 +29,6 @@ import net.bither.bitherj.core.SplitCoin;
 import net.bither.bitherj.core.Out;
 import net.bither.bitherj.core.Tx;
 import net.bither.bitherj.crypto.hd.DeterministicKey;
-import net.bither.bitherj.crypto.hd.HDKeyDerivation;
 import net.bither.bitherj.exception.AddressFormatException;
 import net.bither.bitherj.exception.BitpieColdNoSupportCoinException;
 import net.bither.bitherj.utils.Base58;
@@ -213,14 +212,15 @@ public class QRCodeTxTransport implements Serializable {
         TxTransportType txTransportType = TxTransportType.ColdHD;
         List<HDAccount.HDAccountAddress> addresses = account.getSigningAddressesForInputs(tx
                 .getIns());
+        if (addresses.size() != tx.getIns().size()) return null;
         List<byte[]> hashes = new ArrayList<byte[]>();
         if (tx.getCoin() == Coin.BTC) {
             for (int i = 0; i < addresses.size(); i++) {
                 HDAccount.HDAccountAddress hdAccountAddress = addresses.get(i);
                 In in = tx.getIns().get(i);
                 if (hdAccountAddress.getPathType().isSegwit()) {
-                    DeterministicKey root = HDKeyDerivation.createMasterPubKeyFromExtendedBytes(account.getExternalPub(hdAccountAddress.getPathType()));
-                    DeterministicKey key = root.deriveSoftened(hdAccountAddress.getIndex());
+                    DeterministicKey key = account.getSegwitSigningPubKey(hdAccountAddress);
+                    if (key == null) return null;
                     hashes.add(tx.getSegwitUnsignedInHashes(key.getRedeemScript(), in));
                     if (!tx.isSegwitAddress()) {
                         tx.setIsSegwitAddress(true);
