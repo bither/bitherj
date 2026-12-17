@@ -634,7 +634,7 @@ class TxBuilderDefault implements TxBuilderProtocol {
         List<Out> outs = TxBuilder.getUnspendOuts(unspendTxs);
         sortByCoinDepth(outs);
         if (!address.isHDM() && (coin.length == 0 || coin[0] == Coin.BTC)) {
-            return buildFixedPayment(tx, outs, changeAddress, dynamicFeeBase, isNoPrivKey, scriptPubKey, isCompressed, 0);
+            return buildFixedPayment(tx, outs, changeAddress, dynamicFeeBase, isNoPrivKey, scriptPubKey, isCompressed);
         }
 
         long additionalValueForNextCategory = 0;
@@ -828,17 +828,15 @@ class TxBuilderDefault implements TxBuilderProtocol {
     public Tx buildTx(String changeAddress, List<Out> unspendOuts, Tx tx, Long dynamicFeeBase, boolean isNoPrivKey, Coin... coin) throws TxBuilderException {
         List<Out> outs = new ArrayList<>(unspendOuts);
         sortByCoinDepth(outs);
-        // The HD limit counts all candidates, including receipts not needed to fund the payment.
-        int limitSize = TxBuilder.estimationTxSize(outs, tx.getOuts().size());
         List<Out> preferred = new ArrayList<>();
         for (Out out : outs) {
             if (!out.isPendingReceipt()) preferred.add(out);
         }
         if (preferred.size() < outs.size() && TxBuilder.getAmount(preferred) > TxBuilder.getAmount(tx.getOuts())) {
-            Tx result = buildFixedPayment(tx, preferred, changeAddress, dynamicFeeBase, isNoPrivKey, null, true, limitSize);
+            Tx result = buildFixedPayment(tx, preferred, changeAddress, dynamicFeeBase, isNoPrivKey, null, true);
             if (result != null) return result;
         }
-        return buildFixedPayment(tx, outs, changeAddress, dynamicFeeBase, isNoPrivKey, null, true, limitSize);
+        return buildFixedPayment(tx, outs, changeAddress, dynamicFeeBase, isNoPrivKey, null, true);
     }
 
     // A selection describes a range in the coin-depth ordering. Price both output counts
@@ -847,13 +845,12 @@ class TxBuilderDefault implements TxBuilderProtocol {
         int start, count, size;
         long change, fee = Long.MAX_VALUE;
         boolean missingChange, tooLarge;
-        final int changeBytes, hdLimitSize;
+        final int changeBytes;
         final long rate;
         final boolean monitored, canChange;
 
-        PaymentSelection(int outputs, int hdLimitSize, long rate, boolean monitored, String changeAddress) {
+        PaymentSelection(int outputs, long rate, boolean monitored, String changeAddress) {
             changeBytes = 34 + VarInt.sizeOf(outputs + 1) - VarInt.sizeOf(outputs);
-            this.hdLimitSize = hdLimitSize;
             this.rate = rate;
             this.monitored = monitored;
             canChange = !Utils.isEmpty(changeAddress) && Utils.validBicoinAddress(changeAddress);
@@ -873,8 +870,7 @@ class TxBuilderDefault implements TxBuilderProtocol {
                 if (offset != 0) return;
             } else if (available < MinerFeeUtils.getFinalMinerFee(minimum, monitored)) {
                 return;
-            } else if (withChange <= available &&
-                    Math.max(changeSize, hdLimitSize + 34) <= BitherjSettings.MAX_TX_SIZE) {
+            } else if (withChange <= available && changeSize <= BitherjSettings.MAX_TX_SIZE) {
                 // Try legacy rounding before folding the entire remainder into the fee.
                 long rounded = (changeSize * rate + 500) / 1000;
                 if (rounded < withChange) {
@@ -892,7 +888,7 @@ class TxBuilderDefault implements TxBuilderProtocol {
             long actualFee = returnsChange ? changeFee : available;
             if (actualFee >= fee) return;
             int candidateSize = noChangeSize + (returnsChange ? changeBytes : 0);
-            if (Math.max(candidateSize, hdLimitSize + (returnsChange ? 34 : 0)) > BitherjSettings.MAX_TX_SIZE) {
+            if (candidateSize > BitherjSettings.MAX_TX_SIZE) {
                 tooLarge = true;
                 return;
             }
@@ -911,10 +907,10 @@ class TxBuilderDefault implements TxBuilderProtocol {
     }
 
     private static Tx buildFixedPayment(Tx tx, List<Out> outs, String changeAddress, Long dynamicFeeBase,
-                                        boolean monitored, Script script, boolean compressed, int hdLimitSize) throws TxBuilderException {
+                                        boolean monitored, Script script, boolean compressed) throws TxBuilderException {
         long rate = dynamicFeeBase != null ? dynamicFeeBase : Utils.getFeeBase();
         long value = TxBuilder.getAmount(tx.getOuts());
-        PaymentSelection best = new PaymentSelection(tx.getOuts().size(), hdLimitSize, rate, monitored, changeAddress);
+        PaymentSelection best = new PaymentSelection(tx.getOuts().size(), rate, monitored, changeAddress);
         long total = 0;
         int segwit = 0;
         for (int i = 0; i < outs.size(); i++) {

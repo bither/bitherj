@@ -408,25 +408,50 @@ public class WalletSendTest {
             Address wallet = new Address();
             wallet.address = receive.toAddress();
             wallet.pubKey = receive.getPubKey();
-            for (int i = 0; i < 671; i++) input(10000, wallet.address);
-            // The alternative pays 100,059 sat, but exceeds the 100,000 byte limit.
-            Tx ordinary = wallet.buildTx(670 * 10000 - 100096, recipient, wallet.address, 1000L, false);
-            assertEquals(670, ordinary.getIns().size());
-            assertEquals(1, ordinary.getOuts().size());
-            assertEquals(99876, ordinary.getEstimationTxSize());
-
-            // The HD size limit counts all available inputs even for a small payment.
-            parents.clear();
             List<Out> inputs = new ArrayList<>();
-            inputs.add(input(11100, receive.toAddress()));
-            for (int i = 1; i < 673; i++) inputs.add(input(1000, i < 667 ? receive.toAddress() : receive.toSegwitAddress()));
-            Tx hd = build(inputs, 10200, 1);
-            assertEquals(1, hd.getIns().size());
-            assertEquals(1, hd.getOuts().size());
-            assertEquals(900, hd.getFee());
+            for (int i = 0; i < 671; i++) inputs.add(input(10000, wallet.address));
+            // The alternative pays 100,059 sat, but exceeds the 100,000 byte limit.
+            long amount = 670 * 10000 - 100096;
+            Tx ordinary = wallet.buildTx(amount, recipient, wallet.address, 1000L, false);
+            for (Tx tx : Arrays.asList(ordinary, build(inputs, amount, 1))) {
+                assertEquals(670, tx.getIns().size());
+                assertEquals(1, tx.getOuts().size());
+                assertEquals(99876, tx.getEstimationTxSize());
+            }
         } finally {
             AbstractDb.txProvider = saved;
         }
+    }
+
+    @Test public void hdSizeLimitUsesOnlySelectedInputs() throws Exception {
+        List<Out> inputs = new ArrayList<>();
+        inputs.add(input(100000, receive.toAddress()));
+        for (int i = 0; i < 670; i++) inputs.add(input(1000, receive.toAddress()));
+        Tx small = build(inputs, 10000, 1);
+        assertEquals(1, small.getIns().size());
+        assertEquals(227, small.getEstimationTxSize());
+        assertEquals(89454, small.amountSentToAddress(change.toAddress()));
+        // Both a large fixed payment and a sweep actually need all 671 inputs.
+        long balance = TxBuilder.getAmount(inputs);
+        for (long amount : new long[]{balance - 100100, balance}) {
+            try {
+                build(inputs, amount, 1);
+                fail("All 671 inputs exceed the size limit");
+            } catch (TxBuilderException e) {
+                assertEquals(TxBuilderErrorType.TxMaxSize, e.type);
+            }
+        }
+    }
+
+    @Test public void unusedMixedInputsDoNotPreventCheaperChange() throws Exception {
+        List<Out> inputs = new ArrayList<>();
+        inputs.add(input(11100, receive.toAddress()));
+        for (int i = 1; i < 673; i++) inputs.add(input(1000, i < 667 ? receive.toAddress() : receive.toSegwitAddress()));
+        // Adding a second input returns change and reduces the fee from 900 to 546 sat.
+        Tx tx = build(inputs, 10200, 1);
+        assertEquals(2, tx.getIns().size());
+        assertEquals(2, tx.getOuts().size());
+        assertEquals(1354, tx.amountSentToAddress(change.toAddress()));
     }
 
     @Test public void sweepsCountAllInputsAgainstTheSizeLimit() {
