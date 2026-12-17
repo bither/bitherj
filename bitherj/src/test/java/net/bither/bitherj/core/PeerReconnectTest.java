@@ -7,7 +7,9 @@ import net.bither.bitherj.NotificationService;
 import net.bither.bitherj.api.http.HttpException;
 import net.bither.bitherj.db.AbstractDb;
 import net.bither.bitherj.db.IBlockProvider;
+import net.bither.bitherj.db.IPeerProvider;
 import net.bither.bitherj.db.imp.AbstractBlockProvider;
+import net.bither.bitherj.db.imp.AbstractPeerProvider;
 import net.bither.bitherj.db.imp.base.IDb;
 import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.Utils;
@@ -48,6 +50,7 @@ public class PeerReconnectTest {
     private Peer result;
     private int lookups;
     private long now;
+    private long localHeight;
 
     private static class Tasks extends PeerManager.PeerManagerExecutorService {
         final ArrayDeque<Runnable> queue = new ArrayDeque<Runnable>();
@@ -107,7 +110,7 @@ public class PeerReconnectTest {
                     return null;
                 });
         manager = new PeerManager(tasks, clock, Collections.<Tx>emptyList()) {
-            @Override public long getLastBlockHeight() { return 0; }
+            @Override public long getLastBlockHeight() { return localHeight; }
             @Override Callable<Block> newRecoveryCandidates(int height) {
                 return () -> {
                     if (candidates.isEmpty()) throw recoveryFailure;
@@ -562,6 +565,75 @@ public class PeerReconnectTest {
         manager.peerConnected(peer);
         tasks.drain();
         return peer;
+    }
+
+    private List<Peer> acceptedPeers(Peer source, Peer... peers) throws Exception {
+        IPeerProvider saved = AbstractDb.peerProvider;
+        List<Peer> accepted = new ArrayList<>();
+        AbstractDb.peerProvider = new AbstractPeerProvider() {
+            @Override public void addPeers(List<Peer> items) { accepted.addAll(items); }
+            @Override public void cleanPeers() {}
+            @Override public IDb getReadDb() { throw new AssertionError(); }
+            @Override public IDb getWriteDb() { throw new AssertionError(); }
+        };
+        try {
+            manager.relayedPeers(source, Arrays.asList(peers));
+            tasks.drain();
+            return accepted;
+        } finally {
+            AbstractDb.peerProvider = saved;
+        }
+    }
+
+    @Test public void laggingPeerFilterKeepsOnlyItsOriginalAddressAcrossRestart() throws Exception {
+        SingleBlockWallet db = new SingleBlockWallet() {
+            @Override public Block getMainChainBlock(byte[] hash) {
+                return Arrays.equals(hash, seed.getBlockHash()) ? seed : null;
+            }
+        };
+        AbstractDb.blockProvider = db;
+        AbstractApp.bitherjSetting.setDownloadSpvFinish(true);
+        MainnetHeaders proof = new MainnetHeaders(db.seed);
+        proof.append(db.seed);
+        SocketPeer lagging = new SocketPeer(1) {
+            @Override MainnetHeaders verifiedHeaders() { return proof; }
+        };
+        result = lagging;
+        manager.start();
+        tasks.drain();
+        lagging.state = Peer.State.Connected;
+        lagging.versionLastBlockHeight = db.seed.getBlockNo();
+        localHeight = lagging.versionLastBlockHeight + 13;
+        manager.peerConnected(lagging);
+        tasks.drain();
+        assertEquals(Peer.State.Disconnected, lagging.state);
+        manager.stop();
+        tasks.drain();
+
+        // Filtering must not consult the discarded socket or its header proof.
+        Peer other = new SocketPeer(3);
+        lagging.setPeerAddress(other.getPeerAddress());
+        localHeight = 0;
+        SocketPeer source = connect(2);
+        Peer sameIp = new SocketPeer(1);
+        sameIp.setPeerPort(sameIp.getPeerPort() + 1);
+        assertEquals(Collections.singletonList(other), acceptedPeers(source, sameIp, other));
+    }
+
+    @Test public void onlyTimeoutsAboveTheFailureLimitExcludeRelayedAddresses() throws Exception {
+        SocketPeer source = connect(1);
+        SocketPeer atLimit = connect(2), aboveLimit = connect(3), normal = connect(4);
+        atLimit.setPeerConnectedCnt(6);
+        aboveLimit.setPeerConnectedCnt(7);
+        normal.setPeerConnectedCnt(7);
+        result = null;
+        manager.peerDisconnected(atLimit, Peer.DisconnectReason.Timeout);
+        manager.peerDisconnected(aboveLimit, Peer.DisconnectReason.Timeout);
+        manager.peerDisconnected(normal, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        aboveLimit.setPeerAddress(normal.getPeerAddress());
+        assertEquals(Arrays.asList(atLimit, normal),
+                acceptedPeers(source, new SocketPeer(2), new SocketPeer(3), new SocketPeer(4)));
     }
 
     private Tx outgoing() {

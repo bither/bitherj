@@ -14,10 +14,14 @@ import java.util.List;
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertFalse;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertNotSame;
 import static org.junit.Assert.assertNull;
+import static org.junit.Assert.assertSame;
 import static org.junit.Assert.assertTrue;
 
 public class MainnetHeadersTest {
+    private static final int INTERVAL = BitherjSettings.BLOCK_DIFFICULTY_INTERVAL;
     // Public mainnet headers at two consecutive difficulty boundaries and after the first.
     private static final int NEXT_PERIOD = 979776;
     private static final String PERIOD_START =
@@ -35,13 +39,103 @@ public class MainnetHeadersTest {
 
     static Block periodStart() {
         Block block = new Block(Utils.hexStringToByteArray(PERIOD_START));
-        block.setBlockNo(NEXT_PERIOD - BitherjSettings.BLOCK_DIFFICULTY_INTERVAL);
+        block.setBlockNo(NEXT_PERIOD - INTERVAL);
         return block;
     }
 
     private static final MainnetHeaders.PeriodSource NO_DOWNLOAD = (height, hash) -> {
         throw new AssertionError("Unexpected SPV request at " + height);
     };
+
+    // Use synthetic headers for long chains, keeping real hashes, linkage and difficulty checks.
+    private static class TestHeader extends Block {
+        boolean checked;
+
+        TestHeader(Block previous, int nonce) {
+            setMain(true);
+            setBlockPrev(previous.getBlockHash());
+            setBlockRoot(new byte[32]);
+            setBlockNonce(nonce);
+            setBlockBits(previous.getBlockBits());
+            // Make the first-to-last time span exactly one target period.
+            int spacing = previous.getBlockNo() % INTERVAL == INTERVAL - 2 ? 2 : 1;
+            setBlockTime(previous.getBlockTime() + spacing * BitherjSettings.TARGET_SPACING);
+        }
+
+        @Override public void verifyHeader() { checked = true; }
+    }
+
+    private static MainnetHeaders verifiedThrough(int index) {
+        Block seed = periodStart();
+        MainnetHeaders proof = new MainnetHeaders(seed);
+        proof.append(seed);
+        for (int i = 1; i <= index; i++) {
+            TestHeader next = new TestHeader(proof.tip(), 0);
+            proof.append(next);
+            assertTrue(next.checked);
+        }
+        return proof;
+    }
+
+    @Test
+    public void peersShareOnlyIdenticalCompletedPeriodsAfterIndependentVerification() {
+        MainnetHeaders first = verifiedThrough(2 * INTERVAL);
+        byte[] record = first.resumeRecord(first.tip());
+        assertNotNull(record);
+        for (int p = 1; p < BitherjSettings.MaxPeerConnections; p++) {
+            MainnetHeaders peer = verifiedThrough(2 * INTERVAL);
+            assertSame(first.periodAt(0), peer.periodAt(0));
+            assertSame(first.periodAt(INTERVAL), peer.periodAt(INTERVAL));
+            assertNotSame(first.periodAt(2 * INTERVAL), peer.periodAt(2 * INTERVAL));
+            assertEquals(0, first.compareWork(peer));
+            assertArrayEquals(record, peer.resumeRecord(peer.tip()));
+        }
+        byte[] locator = first.locators().get(0);
+        locator[31] ^= 1;
+        assertFalse(first.matches(locator, first.tip().getBlockNo() - 1));
+        assertTrue(first.matches(first.tip().getBlockPrev(), first.tip().getBlockNo() - 1));
+    }
+
+    @Test
+    public void prefixAtPeriodBoundaryStillChecksRetargetAndPreservesWork() {
+        MainnetHeaders original = verifiedThrough(INTERVAL);
+        List<byte[]> locators = original.locators();
+        MainnetHeaders prefix = original.prefix(locators.get(0), locators);
+        assertSame(original.periodAt(0), prefix.periodAt(0));
+        Block wrong = new TestHeader(prefix.tip(), 0);
+        wrong.setBlockBits(wrong.getBlockBits() + 1);
+        try {
+            prefix.append(wrong);
+            org.junit.Assert.fail("Incorrect difficulty accepted after a shared period");
+        } catch (VerificationException expected) {
+            assertEquals(NEXT_PERIOD - 1, prefix.tip().getBlockNo());
+        }
+        prefix.append(new TestHeader(prefix.tip(), 0));
+        assertEquals(0, prefix.compareWork(original));
+        assertArrayEquals(original.tip().getBlockHash(), prefix.tip().getBlockHash());
+    }
+
+    @Test
+    public void forkInsideSharedPeriodCannotOverwriteHistoryOrWinOnEqualWork() {
+        MainnetHeaders original = verifiedThrough(2 * INTERVAL);
+        List<byte[]> locators = original.locators();
+        MainnetHeaders fork = original.prefix(locators.get(1), locators);
+        Block parent = fork.tip();
+        fork.append(new TestHeader(parent, 1));
+        assertSame(original.periodAt(0), fork.periodAt(0));
+        assertNotSame(original.periodAt(INTERVAL), fork.periodAt(INTERVAL));
+        Block local = fork.tip();
+        assertTrue(original.matches(locators.get(0), local.getBlockNo()));
+        assertFalse(original.matches(local.getBlockHash(), local.getBlockNo()));
+        AbstractBlockProvider db = new Wallet() {
+            public Block getMainChainBlock(byte[] hash) {
+                return Arrays.equals(hash, parent.getBlockHash()) ? parent : null;
+            }
+        };
+        MainnetHeaders equal = original.prefix(locators.get(0), locators);
+        assertEquals(-1, equal.syncStartHeight(local, db));
+        assertEquals(parent.getBlockNo(), original.syncStartHeight(local, db));
+    }
 
     @Test
     public void replayTheWalletPeriodWhenThereIsNoResumeRecord() throws Exception {

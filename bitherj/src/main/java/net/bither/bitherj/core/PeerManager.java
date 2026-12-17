@@ -96,7 +96,8 @@ public class PeerManager {
     private final Set<Peer> connectedPeers;
     // A cached DNS answer can point straight back at the socket that just closed.
     private final HashMap<InetAddress, Long> retryAfter = new HashMap<InetAddress, Long>();
-    private final HashSet<Peer> abandonPeers;
+    // Keep filtering relayed IPs without retaining disconnected peers and their header proofs.
+    private final Set<InetAddress> abandonedPeerAddresses = new HashSet<>();
     private final HashMap<Sha256Hash, HashSet<Peer>> txRelays;
     private final HashMap<Sha256Hash, Tx> publishedTx;
 
@@ -299,7 +300,6 @@ public class PeerManager {
         running = new AtomicBoolean(false);
         connected = new AtomicBoolean(false);
         connectedPeers = Collections.synchronizedSet(new HashSet<Peer>());
-        abandonPeers = new HashSet<Peer>();
         txRelays = new HashMap<Sha256Hash, HashSet<Peer>>();
         publishedTx = new HashMap<Sha256Hash, Tx>();
         tweak = new Random().nextLong();
@@ -551,7 +551,7 @@ public class PeerManager {
 
     private void abandonPeer(final Peer peer) {
         if (!isCurrentPeer(peer)) return;
-        abandonPeers.add(peer);
+        abandonedPeerAddresses.add(peer.getPeerAddress());
         peer.disconnect();
     }
 
@@ -574,7 +574,7 @@ public class PeerManager {
                 if (!isCurrentPeer(fromPeer)) return;
                 ArrayList<Peer> result = new ArrayList<Peer>();
                 for (Peer peer : peers) {
-                    if (!abandonPeers.contains(peer)) {
+                    if (!abandonedPeerAddresses.contains(peer.getPeerAddress())) {
                         result.add(peer);
                     }
                 }
@@ -941,7 +941,7 @@ public class PeerManager {
                 if (!isCurrentPeer(peer)) return;
                 retryAfter.put(peer.getPeerAddress(), nanoTime() + TimeUnit.SECONDS.toNanos(FIRST_RETRY_SECONDS));
                 if (reason == Peer.DisconnectReason.Timeout && peer.getPeerConnectedCnt() > MAX_CONNECT_FAILURE_COUNT) {
-                    abandonPeers.add(peer);
+                    abandonedPeerAddresses.add(peer.getPeerAddress());
                 }
                 if (reason == Peer.DisconnectReason.NoneProtocol) {
                     peer.connectError();

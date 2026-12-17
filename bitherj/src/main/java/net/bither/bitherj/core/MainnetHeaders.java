@@ -16,6 +16,9 @@
 
 package net.bither.bitherj.core;
 
+import com.google.common.collect.Interner;
+import com.google.common.collect.Interners;
+
 import net.bither.bitherj.BitherjSettings;
 import net.bither.bitherj.db.IBlockProvider;
 import net.bither.bitherj.exception.VerificationException;
@@ -31,34 +34,56 @@ final class MainnetHeaders {
     private static final BigInteger TWO_TO_256 = BigInteger.ONE.shiftLeft(256);
 
     private static final int INTERVAL = BitherjSettings.BLOCK_DIFFICULTY_INTERVAL;
+    private static final int HASH_SIZE = 32;
+    // Peers verify independently. Only completed, immutable periods can be shared.
+    private static final Interner<Period> COMPLETE_PERIODS = Interners.newWeakInterner();
 
-    // All headers in a difficulty period share the same work per block.
-    private static final class Period {
+    static final class Period {
         final long bits;
-        final int startTime;
         final BigInteger before, perBlock;
+        private final byte[] hashes = new byte[INTERVAL * HASH_SIZE];
+        private final int[] times = new int[INTERVAL];
 
-        Period(Block header, BigInteger before) {
+        private Period(Block header, BigInteger before) {
             this.bits = header.getBlockBits();
-            this.startTime = header.getBlockTime();
             this.before = before;
             this.perBlock = blockWork(header);
         }
-    }
 
-    private static final class Entry {
-        final byte[] hash;
-        final int time;
-        final Period period;
+        private Period(Period source, int count) {
+            bits = source.bits;
+            before = source.before;
+            perBlock = source.perBlock;
+            System.arraycopy(source.hashes, 0, hashes, 0, count * HASH_SIZE);
+            System.arraycopy(source.times, 0, times, 0, count);
+        }
 
-        Entry(Block header, Period period) {
-            this.hash = header.getBlockHash().clone();
-            this.time = header.getBlockTime();
-            this.period = period;
+        private byte[] hash(int offset) {
+            return Arrays.copyOfRange(hashes, offset * HASH_SIZE, (offset + 1) * HASH_SIZE);
+        }
+
+        private boolean matches(int offset, byte[] hash) {
+            if (hash == null || hash.length != HASH_SIZE) return false;
+            for (int i = 0; i < HASH_SIZE; i++) {
+                if (hashes[offset * HASH_SIZE + i] != hash[i]) return false;
+            }
+            return true;
+        }
+
+        @Override public int hashCode() {
+            return 31 * before.hashCode() + Arrays.hashCode(hashes);
+        }
+
+        @Override public boolean equals(Object obj) {
+            if (!(obj instanceof Period)) return false;
+            Period other = (Period) obj;
+            return bits == other.bits && before.equals(other.before) && perBlock.equals(other.perBlock)
+                    && Arrays.equals(times, other.times) && Arrays.equals(hashes, other.hashes);
         }
     }
 
-    private final List<Entry> headers = new ArrayList<Entry>();
+    private final List<Period> periods = new ArrayList<>();
+    private int size;
     final int firstHeight;
     private final Block anchor;
     private final BigInteger initialWork;
@@ -266,32 +291,42 @@ final class MainnetHeaders {
         return Arrays.equals(header.getBlockPrev(), tip == null ? anchorParent() : tip.getBlockHash());
     }
 
+    Period periodAt(int index) {
+        return periods.get(index / INTERVAL);
+    }
+
     synchronized void append(Block header) {
         header.verifyHeader();
-        if (headers.size() >= Integer.MAX_VALUE - firstHeight)
+        if (header.getBlockHash().length != HASH_SIZE)
+            throw new VerificationException("Invalid mainnet header hash");
+        if (size >= Integer.MAX_VALUE - firstHeight)
             throw new VerificationException("Invalid mainnet header height");
-        int height = firstHeight + headers.size();
+        int height = firstHeight + size;
         if (needsReplay()) {
             boolean atTip = height == restoreTip.getBlockNo();
             if (atTip != Arrays.equals(header.getBlockHash(), restoreTip.getBlockHash()))
                 throw new VerificationException("Peer replay disagrees with the wallet tip or its height");
         }
-        Period period = null;
         if (tip == null) {
             if (!followsTip(header) || !Arrays.equals(header.getBlockHash(), anchor.getBlockHash())) {
                 throw new VerificationException("Peer did not replay the wallet's SPV block");
             }
         } else {
             if (!followsTip(header)) throw new VerificationException("Non-contiguous mainnet headers");
-            period = headers.get(headers.size() - 1).period;
-            header.verifyDifficultyFromPreviousBlock(tip, period.startTime);
+            header.verifyDifficultyFromPreviousBlock(tip, periodAt(size - 1).times[0]);
         }
-        if (period == null || height % INTERVAL == 0) period = new Period(header, work);
         header.setBlockNo(height);
         if (restoreTip != null && height >= restoreTip.getBlockNo() - restoreTip.getBlockNo() % INTERVAL &&
                 height < restoreTip.getBlockNo()) replay.add(header.cloneAsHeader());
+
+        int offset = size % INTERVAL;
+        if (offset == 0) periods.add(new Period(header, work));
+        Period period = periodAt(size);
+        System.arraycopy(header.getBlockHash(), 0, period.hashes, offset * HASH_SIZE, HASH_SIZE);
+        period.times[offset] = header.getBlockTime();
+        if (offset == INTERVAL - 1) periods.set(size / INTERVAL, COMPLETE_PERIODS.intern(period));
         work = work.add(period.perBlock);
-        headers.add(new Entry(header, period));
+        size++;
         tip = header;
     }
 
@@ -301,25 +336,26 @@ final class MainnetHeaders {
 
     boolean matches(byte[] hash, int height) {
         if (height == firstHeight - 1) return Arrays.equals(hash, anchorParent());
-        if (height < firstHeight || height >= firstHeight + headers.size()) return true;
-        return Arrays.equals(hash, headers.get(height - firstHeight).hash);
+        if (height < firstHeight || height >= firstHeight + size) return true;
+        int index = height - firstHeight;
+        return periodAt(index).matches(index % INTERVAL, hash);
     }
 
     // Use the same locator ladder as a wallet download, but always replay the tip.
     synchronized List<byte[]> locators() {
-        return locatorsFrom(headers.size() - 2);
+        return locatorsFrom(size - 2);
     }
 
     synchronized List<byte[]> retryLocators(long peerHeight) {
         // A lagging peer may have matched its own tip. Replay at least that header.
-        return locatorsFrom((int) Math.min(headers.size() - 3L, peerHeight - firstHeight - 1));
+        return locatorsFrom((int) Math.min(size - 3L, peerHeight - firstHeight - 1));
     }
 
     private List<byte[]> locatorsFrom(int start) {
         List<byte[]> result = new ArrayList<byte[]>();
         int step = 1;
         for (int i = start; i >= 0; i -= step) {
-            result.add(headers.get(i).hash);
+            result.add(periodAt(i).hash(i % INTERVAL));
             if (result.size() >= 10) step *= 2;
         }
         result.add(anchorParent());
@@ -337,16 +373,21 @@ final class MainnetHeaders {
         if (!requested) return null;
         MainnetHeaders copy = restart();
         if (Arrays.equals(parent, anchorParent())) return copy;
-        for (int i = headers.size() - 1; i >= 0; i--) {
-            Entry entry = headers.get(i);
-            if (!Arrays.equals(entry.hash, parent)) continue;
-            copy.headers.addAll(headers.subList(0, i + 1));
+        for (int i = size - 1; i >= 0; i--) {
+            Period period = periodAt(i);
+            int offset = i % INTERVAL;
+            if (!period.matches(offset, parent)) continue;
+            copy.size = i + 1;
+            copy.periods.addAll(periods.subList(0, copy.size / INTERVAL));
+            // A fork inside a period must have its own writable suffix.
+            int partial = copy.size % INTERVAL;
+            if (partial != 0) copy.periods.add(new Period(period, partial));
             copy.work = workAt(i);
             copy.tip = new Block();
             copy.tip.setBlockNo(firstHeight + i);
-            copy.tip.setBlockHash(entry.hash);
-            copy.tip.setBlockBits(entry.period.bits);
-            copy.tip.setBlockTime(entry.time);
+            copy.tip.setBlockHash(period.hash(offset));
+            copy.tip.setBlockBits(period.bits);
+            copy.tip.setBlockTime(period.times[offset]);
             return copy;
         }
         return null;
@@ -395,7 +436,7 @@ final class MainnetHeaders {
                 if (before.signum() < 0 || (block.getBlockNo() > previous && before.signum() != 0)) return null;
                 proof = new MainnetHeaders(block, before);
             }
-            if (block.getBlockNo() != proof.firstHeight + proof.headers.size()) return null;
+            if (block.getBlockNo() != proof.firstHeight + proof.size) return null;
             proof.append(block);
         }
         return proof != null && proof.tip.getBlockNo() == height &&
@@ -425,7 +466,7 @@ final class MainnetHeaders {
     }
 
     private BigInteger workAt(int index) {
-        Period period = headers.get(index).period;
+        Period period = periodAt(index);
         return period.before.add(period.perBlock.multiply(BigInteger.valueOf(index % INTERVAL + 1)));
     }
 

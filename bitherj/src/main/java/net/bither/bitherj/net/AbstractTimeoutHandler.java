@@ -33,6 +33,27 @@ public abstract class AbstractTimeoutHandler {
     // A timer which manages expiring channels as their timeouts occur (if configured).
     private static final Timer timeoutTimer = new Timer("AbstractTimeoutHandler timeouts", true);
 
+    // Timer may keep cancelled tasks queued until their deadlines. Do not capture the socket.
+    private static final class TimeoutTask extends TimerTask {
+        private volatile AbstractTimeoutHandler handler;
+
+        TimeoutTask(AbstractTimeoutHandler handler) {
+            this.handler = handler;
+        }
+
+        @Override public boolean cancel() {
+            if (!super.cancel()) return false; // A timeout already dispatched must still run.
+            handler = null;
+            return true;
+        }
+
+        @Override public void run() {
+            AbstractTimeoutHandler target = handler;
+            handler = null;
+            if (target != null) target.timeoutOccurred();
+        }
+    }
+
     /**
      * <p>Enables or disables the timeout entirely. This may be useful if you want to store the timeout value but wish
      * to temporarily disable/enable timeouts.</p>
@@ -65,16 +86,13 @@ public abstract class AbstractTimeoutHandler {
      * Resets the current progress towards timeout to 0.
      */
     protected synchronized void resetTimeout() {
-        if (timeoutTask != null)
+        if (timeoutTask != null) {
             timeoutTask.cancel();
+            timeoutTask = null;
+        }
         if (timeoutMillis == 0 || !timeoutEnabled)
             return;
-        timeoutTask = new TimerTask() {
-            @Override
-            public void run() {
-                timeoutOccurred();
-            }
-        };
+        timeoutTask = new TimeoutTask(this);
         timeoutTimer.schedule(timeoutTask, timeoutMillis);
     }
 
