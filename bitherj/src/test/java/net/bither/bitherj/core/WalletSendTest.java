@@ -62,13 +62,16 @@ public class WalletSendTest {
         }
     }
 
-    @Test public void hdFixedPaymentsKeepMinimumInputsInOrderAtHighFeeRates() throws Exception {
-        List<Out> inputs = Arrays.asList(input(546, receive.toAddress()), input(100000, receive.toAddress()));
+    @Test public void hdFixedPaymentsPreferLargerInputsWithoutReorderingCandidates() throws Exception {
+        Out small = input(546, receive.toAddress());
+        Out large = input(100000, receive.toAddress());
+        List<Out> inputs = Arrays.asList(small, large);
         Tx fixed = build(inputs, 50000, 10);
-        assertEquals(2, fixed.getIns().size());
-        assertArrayEquals(inputs.get(0).getTxHash(), fixed.getIns().get(0).getPrevTxHash());
+        assertEquals(1, fixed.getIns().size());
+        assertArrayEquals(large.getTxHash(), fixed.getIns().get(0).getPrevTxHash());
+        assertSame(small, inputs.get(0));
         assertEquals(50000, fixed.amountSentToAddress(recipient));
-        assertEquals(46786, fixed.amountSentToAddress(change.toAddress()));
+        assertEquals(47730, fixed.amountSentToAddress(change.toAddress()));
         assertEquals(546, build(inputs, 546, 10).amountSentToAddress(recipient));
         assertInsufficientAfterFees(inputs, 100000);
     }
@@ -244,15 +247,19 @@ public class WalletSendTest {
         assertEquals(1900546 - 1572870, tx.amountSentToAddress(recipient));
     }
 
-    @Test public void hdFixedPaymentStopsOnceTheAmountAndFeeAreCovered() throws Exception {
-        List<Out> inputs = Arrays.asList(input(1000, receive.toAddress()),
-                input(100000, receive.toAddress()), input(546, receive.toAddress()));
+    @Test public void hdFixedPaymentsBreakEqualDepthAndValueTiesByOutpoint() throws Exception {
+        Out first = input(30000, receive.toAddress());
+        Out second = first.getTx().addOutput(30000, receive.toAddress());
+        Out third = input(30000, receive.toAddress());
+        List<Out> inputs = Arrays.asList(third, second, first);
         Tx tx = build(inputs, 50000, 10);
         assertEquals(2, tx.getIns().size());
-        assertArrayEquals(inputs.get(0).getTxHash(), tx.getIns().get(0).getPrevTxHash());
-        assertArrayEquals(inputs.get(1).getTxHash(), tx.getIns().get(1).getPrevTxHash());
+        assertArrayEquals(first.getTxHash(), tx.getIns().get(0).getPrevTxHash());
+        assertArrayEquals(second.getTxHash(), tx.getIns().get(1).getPrevTxHash());
+        assertEquals(0, tx.getIns().get(0).getPrevOutSn());
+        assertEquals(1, tx.getIns().get(1).getPrevOutSn());
         assertEquals(50000, tx.amountSentToAddress(recipient));
-        assertEquals(47240, tx.amountSentToAddress(change.toAddress()));
+        assertEquals(6240, tx.amountSentToAddress(change.toAddress()));
     }
 
     @Test public void minimumOnlyBalanceCanWaitForALowerRate() throws Exception {
@@ -261,21 +268,20 @@ public class WalletSendTest {
         assertInsufficientAfterFees(inputs, 1092);
     }
 
-    @Test public void hdFixedPaymentsKeepBothLegacyAndSegwitMinimumInputs() throws Exception {
+    @Test public void hdFixedPaymentsLeaveUnusedMinimumInputsForSweeps() throws Exception {
         List<Out> inputs = Arrays.asList(input(546, receive.toAddress()),
                 input(546, receive.toSegwitAddress()), input(100000, receive.toAddress()));
         for (long rate : new long[]{5, 6}) {
             Tx tx = build(inputs, 50000, rate);
-            assertEquals(3, tx.getIns().size());
-            assertArrayEquals(inputs.get(0).getTxHash(), tx.getIns().get(0).getPrevTxHash());
-            assertArrayEquals(inputs.get(1).getTxHash(), tx.getIns().get(1).getPrevTxHash());
+            assertEquals(1, tx.getIns().size());
+            assertArrayEquals(inputs.get(2).getTxHash(), tx.getIns().get(0).getPrevTxHash());
         }
         Tx sweep = build(inputs, 101092, 5);
         assertEquals(3, sweep.getIns().size());
         assertEquals(98922, sweep.amountSentToAddress(recipient));
     }
 
-    @Test public void ordinaryAddressSelectsByCoinDepthAndSweepsAllInputs() throws Exception {
+    @Test public void ordinaryAndHdPaymentsSelectByCoinDepthAndSweepAllInputs() throws Exception {
         ITxProvider saved = AbstractDb.txProvider;
         IBlockProvider blocks = AbstractDb.blockProvider;
         AbstractDb.blockProvider = provider(IBlockProvider.class);
@@ -300,6 +306,10 @@ public class WalletSendTest {
             assertEquals(2, fixed.getIns().size());
             assertArrayEquals(small.getTxHash(), fixed.getIns().get(0).getPrevTxHash());
             assertEquals(50000, fixed.amountSentToAddress(recipient));
+            Tx hd = build(Arrays.asList(large, small), 50000, 10);
+            assertEquals(2, hd.getIns().size());
+            assertArrayEquals(small.getTxHash(), hd.getIns().get(0).getPrevTxHash());
+            assertEquals(46786, hd.amountSentToAddress(change.toAddress()));
             small.setCoinDepth(1000 * small.getOutValue());
             Tx sameAge = wallet.buildTx(50000, recipient, wallet.address, 10000L, false);
             assertEquals(1, sameAge.getIns().size());

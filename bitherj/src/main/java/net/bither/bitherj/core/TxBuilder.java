@@ -598,17 +598,7 @@ class TxBuilderEmptyWallet implements TxBuilderProtocol {
 }
 
 class TxBuilderDefault implements TxBuilderProtocol {
-    public Tx buildTx(Address address, String changeAddress, List<Tx> unspendTxs, Tx tx, Long dynamicFeeBase, boolean isNoPrivKey, Coin... coin) {
-        boolean isCompressed = address.isCompressed();
-        Script scriptPubKey = null;
-        if (address.isHDM()) {
-            scriptPubKey = new Script(address.getPubKey());
-        } else {
-            scriptPubKey = ScriptBuilder.createOutputScript(address.address);
-        }
-
-        List<Out> outs = TxBuilder.getUnspendOuts(unspendTxs);
-
+    private static void sortByCoinDepth(List<Out> outs) {
         final Block tip = outs.size() > 1 && AbstractDb.blockProvider != null
                 ? BlockChain.getInstance().getLastBlock() : null;
         Collections.sort(outs, new Comparator<Out>() {
@@ -637,6 +627,19 @@ class TxBuilderDefault implements TxBuilderProtocol {
                 }
             }
         });
+    }
+
+    public Tx buildTx(Address address, String changeAddress, List<Tx> unspendTxs, Tx tx, Long dynamicFeeBase, boolean isNoPrivKey, Coin... coin) {
+        boolean isCompressed = address.isCompressed();
+        Script scriptPubKey = null;
+        if (address.isHDM()) {
+            scriptPubKey = new Script(address.getPubKey());
+        } else {
+            scriptPubKey = ScriptBuilder.createOutputScript(address.address);
+        }
+
+        List<Out> outs = TxBuilder.getUnspendOuts(unspendTxs);
+        sortByCoinDepth(outs);
 
         long additionalValueForNextCategory = 0;
         List<Out> selection3 = null;
@@ -827,7 +830,8 @@ class TxBuilderDefault implements TxBuilderProtocol {
     }
 
     public Tx buildTx(String changeAddress, List<Out> unspendOuts, Tx tx, Long dynamicFeeBase, boolean isNoPrivKey, Coin... coin) {
-        List<Out> outs = unspendOuts;
+        List<Out> outs = new ArrayList<>(unspendOuts);
+        sortByCoinDepth(outs);
 
         long additionalValueForNextCategory = 0;
         List<Out> selection3 = null;
