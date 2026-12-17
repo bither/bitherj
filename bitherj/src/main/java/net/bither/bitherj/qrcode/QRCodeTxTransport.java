@@ -31,11 +31,14 @@ import net.bither.bitherj.core.Tx;
 import net.bither.bitherj.crypto.hd.DeterministicKey;
 import net.bither.bitherj.exception.AddressFormatException;
 import net.bither.bitherj.exception.BitpieColdNoSupportCoinException;
+import net.bither.bitherj.script.Script;
+import net.bither.bitherj.script.ScriptBuilder;
 import net.bither.bitherj.utils.Base58;
 import net.bither.bitherj.utils.Utils;
 
 import java.io.Serializable;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
 import java.util.regex.Matcher;
@@ -209,10 +212,28 @@ public class QRCodeTxTransport implements Serializable {
 
     public static String getHDAccountMonitoredUnsignedTx(Tx tx, String toAddress,
                                                          HDAccount account) {
+        if (tx.getCoin() == Coin.BTC &&
+                (tx.getTxVer() != Tx.TX_VERSION || tx.getTxLockTime() != Tx.TX_LOCKTIME)) return null;
         TxTransportType txTransportType = TxTransportType.ColdHD;
-        List<HDAccount.HDAccountAddress> addresses = account.getSigningAddressesForInputs(tx
-                .getIns());
-        if (addresses.size() != tx.getIns().size()) return null;
+        List<HDAccount.HDAccountAddress> addresses = account.getSigningAddressesForInputs(tx.getIns());
+        if (addresses.isEmpty() || addresses.size() != tx.getIns().size()) return null;
+        String sender;
+        if (tx.getCoin() == Coin.BTC && tx.getOuts().size() == 1) {
+            // A payment without change uses the first signing address in the cold wallet QR.
+            sender = addresses.get(0).getAddress();
+            if (Utils.isEmpty(sender)) return null;
+            try {
+                if (Base58.decodeChecked(sender).length != 21) return null;
+            } catch (AddressFormatException e) {
+                return null;
+            }
+            Script expected = ScriptBuilder.createOutputScript(sender);
+            if (expected == null || !Arrays.equals(expected.getProgram(), tx.getIns().get(0).getPrevOutScript())) {
+                return null;
+            }
+        } else {
+            sender = tx.getFromAddress();
+        }
         List<byte[]> hashes = new ArrayList<byte[]>();
         if (tx.getCoin() == Coin.BTC) {
             for (int i = 0; i < addresses.size(); i++) {
@@ -234,7 +255,7 @@ public class QRCodeTxTransport implements Serializable {
         }
 
         QRCodeTxTransport qrCodeTransport = new QRCodeTxTransport();
-        qrCodeTransport.setMyAddress(tx.getFromAddress());
+        qrCodeTransport.setMyAddress(sender);
         qrCodeTransport.setToAddress(toAddress);
         qrCodeTransport.setTo(tx.amountSentToAddress(toAddress));
         qrCodeTransport.setFee(tx.getFee());
@@ -537,7 +558,9 @@ public class QRCodeTxTransport implements Serializable {
             str = str.substring(strArray[0].length() + 1);
             strArray = QRCodeUtil.splitString(str);
         }
-        boolean hasChangeAddress = isAddressHex(strArray[1]);
+        // Base58Check addresses carry a version byte and a 20-byte hash in the QR payload.
+        // A shorter fee such as 0x170c can share an address prefix.
+        boolean hasChangeAddress = strArray[1].length() == 42 && isAddressHex(strArray[1]);
         if (hasChangeAddress) {
             try {
                 long changeAmt = Long.parseLong(strArray[2], 16);

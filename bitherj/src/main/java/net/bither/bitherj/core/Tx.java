@@ -642,6 +642,30 @@ public class Tx extends Message implements Comparable<Tx> {
         return isSegwitTx;
     }
 
+    // Parsing a transaction does not retain the witness stacks. Database rows also
+    // lose the SegWit flags, so check each input, including those in mixed payments.
+    boolean hasRequiredWitnesses() {
+        boolean includeWitness = isSigned && isSegwitAddress;
+        if (!includeWitness && (isSegwitTx || isSegwitAddress)) return false;
+        if (includeWitness && (witnesses == null || witnesses.size() != ins.size())) return false;
+        for (int i = 0; i < ins.size(); i++) {
+            byte[] script = ins.get(i).getInSignature();
+            if (script == null) return false;
+            if (includeWitness) {
+                byte[] stack = witnesses.get(i);
+                if (stack == null || stack.length == 0) return false;
+                if (stack[0] != 0) continue;
+            }
+            // Legacy inputs may have an empty stack. Native inputs and P2SH-wrapped
+            // witness programs need the corresponding stack to be relayed.
+            if (script.length == 0) return false;
+            int offset = (script[0] & 0xff) == script.length - 1 ? 1 : 0;
+            int size = script.length - offset - 2;
+            if ((size == 20 || size == 32) && script[offset] == 0 && script[offset + 1] == size) return false;
+        }
+        return true;
+    }
+
     public int getOptimalEncodingMessageSize() {
         if (optimalEncodingMessageSize != 0) {
             return optimalEncodingMessageSize;
@@ -1296,8 +1320,8 @@ public class Tx extends Message implements Comparable<Tx> {
                     ? 256 : length + 4);
             // Legacy inputs in mixed transactions always sign the serialization without witnesses.
             bitcoinSerializeToStream(bos, false);
-            // We also have to write a hash type (sigHashType is actually an unsigned char)
-            uint32ToByteStreamLE(sigHashType, bos);
+            // Zero-extend the signature byte so ANYONECANPAY cannot sign-extend into the upper bytes.
+            uint32ToByteStreamLE(sigHashType & 0xff, bos);
             // Note that this is NOT reversed to ensure it will be signed correctly. If it were
             // to be printed out
             // however then we would expect that it is IS reversed.

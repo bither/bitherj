@@ -25,6 +25,7 @@ import net.bither.bitherj.core.Tx;
 
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public interface IHDAccountAddressProvider {
 
@@ -33,6 +34,8 @@ public interface IHDAccountAddressProvider {
     int issuedIndex(int hdAccountId, AbstractHD.PathType pathType);
 
     int allGeneratedAddressCount(int hdAccountId, AbstractHD.PathType pathType);
+
+    Set<Integer> missingAddressIndexes(int hdAccountId, AbstractHD.PathType pathType, int start, int count);
 
     void updateIssuedIndex(int hdAccountId, AbstractHD.PathType pathType, int index);
 

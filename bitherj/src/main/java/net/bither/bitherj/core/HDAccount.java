@@ -22,11 +22,13 @@ import net.bither.bitherj.crypto.EncryptedData;
 import net.bither.bitherj.crypto.KeyCrypterException;
 import net.bither.bitherj.crypto.TransactionSignature;
 import net.bither.bitherj.crypto.hd.DeterministicKey;
+import net.bither.bitherj.crypto.hd.HDDerivationException;
 import net.bither.bitherj.crypto.hd.HDKeyDerivation;
 import net.bither.bitherj.crypto.mnemonic.EncryptionException;
 import net.bither.bitherj.crypto.mnemonic.MnemonicCode;
 import net.bither.bitherj.crypto.mnemonic.MnemonicException;
 import net.bither.bitherj.db.AbstractDb;
+import net.bither.bitherj.db.IHDAccountAddressProvider;
 import net.bither.bitherj.db.IHDAccountProvider;
 import net.bither.bitherj.exception.PasswordException;
 import net.bither.bitherj.exception.TxBuilderException;
@@ -403,19 +405,12 @@ public class HDAccount extends Address {
         return AbstractDb.hdAccountProvider.getHDFirstAddress(hdSeedId);
     }
 
-    public void supplyEnoughKeys(boolean isSyncedComplete) {
+    public synchronized void supplyEnoughKeys(boolean isSyncedComplete) {
         AbstractHD.PathType externalPath = AbstractHD.PathType.EXTERNAL_ROOT_PATH;
         int lackOfExternal = issuedExternalIndex(externalPath) + 1 + LOOK_AHEAD_SIZE -
                 allGeneratedExternalAddressCount(externalPath);
         if (lackOfExternal > 0) {
             supplyNewExternalKey(lackOfExternal, isSyncedComplete, externalPath);
-        }
-
-        AbstractHD.PathType externalSegwitPath = AbstractHD.PathType.EXTERNAL_BIP49_PATH;
-        int lackOfSegwitExternal = issuedExternalIndex(externalSegwitPath) + 1 + LOOK_AHEAD_SIZE -
-                allGeneratedExternalAddressCount(externalSegwitPath);
-        if (lackOfSegwitExternal > 0) {
-            supplyNewExternalKey(lackOfSegwitExternal, isSyncedComplete, externalSegwitPath);
         }
 
         AbstractHD.PathType internalPath = AbstractHD.PathType.INTERNAL_ROOT_PATH;
@@ -425,63 +420,113 @@ public class HDAccount extends Address {
             supplyNewInternalKey(lackOfInternal, isSyncedComplete, internalPath);
         }
 
-        AbstractHD.PathType internalSegwitPath = AbstractHD.PathType.INTERNAL_BIP49_PATH;
-        int lackOfSegwitInternal = issuedInternalIndex(internalSegwitPath) + 1 + LOOK_AHEAD_SIZE -
-                allGeneratedInternalAddressCount(internalSegwitPath);
-        if (lackOfSegwitInternal > 0) {
-            supplyNewInternalKey(lackOfSegwitInternal, isSyncedComplete, internalSegwitPath);
-        }
+        boolean repaired = fillSegwitAddresses(AbstractHD.PathType.EXTERNAL_BIP49_PATH, isSyncedComplete, null);
+        fillSegwitAddresses(AbstractHD.PathType.INTERNAL_BIP49_PATH, isSyncedComplete, null);
+        if (repaired) PeerManager.instance().refreshBloomFilterAndMempool();
     }
 
-    public void addSegwitPub(CharSequence password) {
-        if (AbstractDb.hdAccountProvider.getHDAccountEncryptSeed(hdSeedId) == null) {
-            return;
-        }
-        if (AbstractDb.hdAccountProvider.getSegwitExternalPub(hdSeedId) != null && AbstractDb.hdAccountProvider.getSegwitInternalPub(hdSeedId) != null) {
-            return;
-        }
+    private int nextAddressIndex(AbstractHD.PathType path) {
+        int issued = AbstractDb.hdAccountAddressProvider.issuedIndex(hdSeedId, path);
+        return issued < -1 || issued > Integer.MAX_VALUE - LOOK_AHEAD_SIZE ? -1 : issued + 1;
+    }
+
+    private byte[] branchPub(AbstractHD.PathType path) {
+        return path.isExternal() ? getExternalPub(path) : getInternalPub(path);
+    }
+
+    public boolean hasCompleteSegwitAddresses() {
+        return hasSegwitAddresses(AbstractHD.PathType.EXTERNAL_BIP49_PATH)
+                && hasSegwitAddresses(AbstractHD.PathType.INTERNAL_BIP49_PATH);
+    }
+
+    private boolean hasSegwitAddresses(AbstractHD.PathType path) {
+        int next = nextAddressIndex(path);
+        return verifiedAddress(path, next) != null && AbstractDb.hdAccountAddressProvider
+                .missingAddressIndexes(hdSeedId, path, next, LOOK_AHEAD_SIZE).isEmpty();
+    }
+
+    // Count alone cannot detect a gap left by a partially written address batch.
+    // Return true for repairs inside the window, excluding the routine one-key append.
+    private boolean fillSegwitAddresses(AbstractHD.PathType path, boolean synced, byte[] seedPub) {
+        byte[] pub = seedPub == null ? branchPub(path) : seedPub.clone();
+        if (pub == null || pub.length != 65) return false;
+        int next = nextAddressIndex(path);
+        if (next < 0) return false;
+        IHDAccountAddressProvider provider = AbstractDb.hdAccountAddressProvider;
+        Set<Integer> missing = provider.missingAddressIndexes(hdSeedId, path, next, LOOK_AHEAD_SIZE);
+        if (missing.isEmpty()) return false;
+        List<HDAccountAddress> batch = new ArrayList<>(missing.size());
         try {
-            DeterministicKey master = masterKey(password);
-            if (master == null) {
-                return ;
+            DeterministicKey root = HDKeyDerivation.createMasterPubKeyFromExtendedBytes(pub);
+            if (seedPub == null) {
+                // Cross-check the issued branch and both sides of every gap. A tail append
+                // only needs the endpoints of the existing range.
+                Set<Integer> checks = new HashSet<>();
+                if (next > 0) {
+                    checks.add(0);
+                    checks.add(next - 1);
+                }
+                int remaining = LOOK_AHEAD_SIZE - missing.size();
+                if (Collections.min(missing) < next + remaining) {
+                    for (int offset = 0; offset < LOOK_AHEAD_SIZE; offset++) checks.add(next + offset);
+                    checks.removeAll(missing);
+                } else if (remaining > 0) {
+                    checks.add(next);
+                    checks.add(next + remaining - 1);
+                }
+                if (checks.isEmpty()) return false;
+                for (int index : checks) {
+                    HDAccountAddress existing = provider.addressForPath(hdSeedId, path, index);
+                    if (existing == null || !root.deriveSoftened(index).toSegwitAddress().equals(existing.getAddress())) {
+                        return false;
+                    }
+                }
             }
-            DeterministicKey accountPurpose49Key = getAccount(master, AbstractHD.PurposePathLevel.P2SHP2WPKH);
-            DeterministicKey externalBIP49Key = getChainRootKey(accountPurpose49Key, AbstractHD.PathType
-                    .EXTERNAL_ROOT_PATH);
-            DeterministicKey internalBIP49Key = getChainRootKey(accountPurpose49Key, AbstractHD.PathType
-                    .INTERNAL_ROOT_PATH);
-            AbstractDb.hdAccountProvider.addHDAccountSegwitPub(hdSeedId, externalBIP49Key.getPubKeyExtended(), internalBIP49Key.getPubKeyExtended());
-            List<HDAccount.HDAccountAddress> externalBIP49Addresses = new ArrayList<HDAccountAddress>();
-            List<HDAccount.HDAccountAddress> internalBIP49Addresses = new ArrayList<HDAccountAddress>();
-            for (int i = 0;
-                 i < LOOK_AHEAD_SIZE;
-                 i++) {
-                byte[] subExternalBIP49Pub = externalBIP49Key.deriveSoftened(i).getPubKey();
-                HDAccount.HDAccountAddress externalBIP49Address = new HDAccount.HDAccountAddress
-                        (subExternalBIP49Pub, AbstractHD.PathType.EXTERNAL_BIP49_PATH, i, isSyncComplete(),
-                                hdSeedId);
-                externalBIP49Addresses.add(externalBIP49Address);
+            for (int index : missing) {
+                batch.add(new HDAccountAddress(root.deriveSoftened(index).getPubKey(), path, index, synced, hdSeedId));
+            }
+        } catch (IllegalArgumentException | HDDerivationException e) {
+            log.warn("Invalid SegWit public key for {}", path);
+            return false;
+        }
+        // An address can already exist at a different index, even outside this window.
+        List<String> candidates = new ArrayList<>(batch.size());
+        for (HDAccountAddress address : batch) candidates.add(address.getAddress());
+        synchronized (provider) {
+            if (!provider.getBelongAccountAddresses(candidates).isEmpty()) return false;
+            provider.addAddress(batch);
+        }
+        return missing.size() > 1 || !missing.contains(next + (LOOK_AHEAD_SIZE - 1));
+    }
 
-
-                byte[] subInternalBIP49Pub = internalBIP49Key.deriveSoftened(i).getPubKey();
-                HDAccount.HDAccountAddress internalBIP49Address = new HDAccount.HDAccountAddress
-                        (subInternalBIP49Pub, AbstractHD.PathType.INTERNAL_BIP49_PATH, i, isSyncComplete(),
-                                hdSeedId);
-                internalBIP49Addresses.add(internalBIP49Address);
+    public synchronized void addSegwitPub(CharSequence password) {
+        IHDAccountProvider provider = AbstractDb.hdAccountProvider;
+        if (provider.getHDAccountEncryptSeed(hdSeedId) == null || hasCompleteSegwitAddresses()) return;
+        DeterministicKey master = null, account = null, external = null, internal = null;
+        try {
+            master = masterKey(password);
+            if (master == null) return;
+            account = getAccount(master, AbstractHD.PurposePathLevel.P2SHP2WPKH);
+            external = getChainRootKey(account, AbstractHD.PathType.EXTERNAL_ROOT_PATH);
+            internal = getChainRootKey(account, AbstractHD.PathType.INTERNAL_ROOT_PATH);
+            byte[] externalPub = external.getPubKeyExtended();
+            byte[] internalPub = internal.getPubKeyExtended();
+            if (provider.getSegwitExternalPub(hdSeedId) == null && provider.getSegwitInternalPub(hdSeedId) == null) {
+                provider.addHDAccountSegwitPub(hdSeedId, externalPub, internalPub);
             }
-            for (HDAccount.HDAccountAddress addr : externalBIP49Addresses) {
-                addr.setHdAccountId(hdSeedId);
-            }
-            for (HDAccount.HDAccountAddress addr : internalBIP49Addresses) {
-                addr.setHdAccountId(hdSeedId);
-            }
-            AbstractDb.hdAccountAddressProvider.addAddress(externalBIP49Addresses);
-            AbstractDb.hdAccountAddressProvider.addAddress(internalBIP49Addresses);
-            externalBIP49Key.wipe();
-            internalBIP49Key.wipe();
-            accountPurpose49Key.clearPrivateKey();
+            // Only repair a previous attempt if both persisted branches belong to this account.
+            if (!Arrays.equals(provider.getSegwitExternalPub(hdSeedId), externalPub) ||
+                    !Arrays.equals(provider.getSegwitInternalPub(hdSeedId), internalPub)) return;
+            boolean synced = isSyncComplete();
+            fillSegwitAddresses(AbstractHD.PathType.EXTERNAL_BIP49_PATH, synced, externalPub);
+            fillSegwitAddresses(AbstractHD.PathType.INTERNAL_BIP49_PATH, synced, internalPub);
         } catch (MnemonicException e) {
-            e.printStackTrace();
+            log.warn("Unable to derive SegWit addresses", e);
+        } finally {
+            if (external != null) external.wipe();
+            if (internal != null) internal.wipe();
+            if (account != null) account.wipe();
+            if (master != null) master.wipe();
         }
     }
 
@@ -953,14 +998,16 @@ public class HDAccount extends Address {
     }
 
     public DeterministicKey getSegwitSigningPubKey(HDAccountAddress address) {
-        AbstractHD.PathType path = address.getPathType();
-        byte[] root = path.isExternal() ? getExternalPub(path) : getInternalPub(path);
+        DeterministicKey key = deriveAddressKey(address.getPathType(), address.getIndex());
+        return key != null && key.toSegwitAddress().equals(address.getAddress()) ? key : null;
+    }
+
+    private DeterministicKey deriveAddressKey(AbstractHD.PathType path, int index) {
+        byte[] root = branchPub(path);
         if (root == null || root.length != 65) return null;
         try {
-            DeterministicKey key = HDKeyDerivation.createMasterPubKeyFromExtendedBytes(root)
-                    .deriveSoftened(address.getIndex());
-            return key.toSegwitAddress().equals(address.getAddress()) ? key : null;
-        } catch (IllegalArgumentException e) {
+            return HDKeyDerivation.createMasterPubKeyFromExtendedBytes(root.clone()).deriveSoftened(index);
+        } catch (IllegalArgumentException | HDDerivationException e) {
             return null;
         }
     }
@@ -986,11 +1033,29 @@ public class HDAccount extends Address {
                 index);
     }
 
-    private String getNewChangeAddress(boolean isSegwitChangeAddress) {
-        AbstractHD.PathType pathType = isSegwitChangeAddress ? AbstractHD.PathType.INTERNAL_BIP49_PATH : AbstractHD.PathType.INTERNAL_ROOT_PATH;
-        return addressForPath(pathType,
-                issuedInternalIndex(pathType) + 1)
-                .getAddress();
+    public boolean isLegacyMonitoredAccount() {
+        // Existing BIP49 rows indicate missing keys, even if neither branch is available.
+        return !hasPrivKey() && getInternalPub(AbstractHD.PathType.INTERNAL_BIP49_PATH) == null
+                && getExternalPub(AbstractHD.PathType.EXTERNAL_BIP49_PATH) == null
+                && allGeneratedInternalAddressCount(AbstractHD.PathType.INTERNAL_BIP49_PATH) == 0
+                && allGeneratedExternalAddressCount(AbstractHD.PathType.EXTERNAL_BIP49_PATH) == 0;
+    }
+
+    private synchronized String getNewChangeAddress(boolean segwit) {
+        if (segwit && isLegacyMonitoredAccount()) segwit = false;
+        AbstractHD.PathType path = segwit ? AbstractHD.PathType.INTERNAL_BIP49_PATH : AbstractHD.PathType.INTERNAL_ROOT_PATH;
+        return verifiedAddress(path, nextAddressIndex(path));
+    }
+
+    private String verifiedAddress(AbstractHD.PathType path, int next) {
+        if (next < 0) return null;
+        HDAccountAddress address = AbstractDb.hdAccountAddressProvider.addressForPath(hdSeedId, path, next);
+        // Verify the stored row against the requested branch, including regular change on legacy accounts.
+        if (address == null || address.getPathType() != path || address.getIndex() != next) return null;
+        DeterministicKey key = deriveAddressKey(path, next);
+        if (key == null || !Arrays.equals(key.getPubKey(), address.getPub())) return null;
+        String expected = path.isSegwit() ? key.toSegwitAddress() : key.toAddress();
+        return expected.equals(address.getAddress()) ? expected : null;
     }
 
     public void updateSyncComplete(HDAccountAddress accountAddress) {

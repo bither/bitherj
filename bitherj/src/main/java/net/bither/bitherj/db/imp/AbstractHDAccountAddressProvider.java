@@ -37,7 +37,9 @@ import net.bither.bitherj.utils.Utils;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -103,6 +105,23 @@ public abstract class AbstractHDAccountAddressProvider extends AbstractProvider 
             }
         });
         return count[0];
+    }
+
+    @Override
+    public Set<Integer> missingAddressIndexes(int hdAccountId, AbstractHD.PathType pathType, int start, int count) {
+        final Set<Integer> missing = new LinkedHashSet<>();
+        for (int offset = 0; offset < count; offset++) missing.add(start + offset);
+        String sql = "select address_index from hd_account_addresses where hd_account_id=? and path_type=? " +
+                "and address_index>=? and address_index<?";
+        execQueryLoop(sql, new String[]{Integer.toString(hdAccountId), Integer.toString(pathType.getValue()),
+                Integer.toString(start), Long.toString((long) start + count)}, new Function<ICursor, Void>() {
+            @Override
+            public Void apply(ICursor cursor) {
+                missing.remove(cursor.getInt(0));
+                return null;
+            }
+        });
+        return missing;
     }
 
     @Override
@@ -302,13 +321,16 @@ public abstract class AbstractHDAccountAddressProvider extends AbstractProvider 
     @Override
     public List<Out> getUnspendOutByHDAccount(int hdAccountId) {
         final List<Out> outItems = new ArrayList<Out>();
-        String unspendOutSql = "select a.* from outs a,txs b where a.tx_hash=b.tx_hash " +
+        String unspendOutSql = "select a.*, (b.block_no is null and ifnull(b.source,0)=0) as pending_receipt " +
+                "from outs a,txs b where a.tx_hash=b.tx_hash " +
                 " and (a.out_status=? or a.out_status=?) and a.hd_account_id=?";
         this.execQueryLoop(unspendOutSql, new String[]{Integer.toString(Out.OutStatus.unspent.getValue()), Integer.toString(Out.OutStatus.reloadUnSpent.getValue()), Integer.toString(hdAccountId)}, new Function<ICursor, Void>() {
             @Nullable
             @Override
             public Void apply(@Nullable ICursor c) {
-                outItems.add(AbstractTxProvider.applyCursorOut(c));
+                Out out = AbstractTxProvider.applyCursorOut(c);
+                out.setPendingReceipt(c.getInt(c.getColumnIndex("pending_receipt")) != 0);
+                outItems.add(out);
                 return null;
             }
         });

@@ -37,6 +37,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -46,6 +47,7 @@ import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
@@ -99,7 +101,8 @@ public class PeerManager {
     // Keep filtering relayed IPs without retaining disconnected peers and their header proofs.
     private final Set<InetAddress> abandonedPeerAddresses = new HashSet<>();
     private final HashMap<Sha256Hash, HashSet<Peer>> txRelays;
-    private final HashMap<Sha256Hash, Tx> publishedTx;
+    // Send, peer request and confirmation callbacks can run on different threads.
+    private final ConcurrentHashMap<Sha256Hash, Tx> publishedTx;
 
     private volatile boolean synchronizing;
     private Peer downloadingPeer;
@@ -268,7 +271,18 @@ public class PeerManager {
     }
 
     private Timer syncTimeOutTimer;
-    private final HashMap<Sha256Hash, TimerTask> publishTimeouts = new HashMap<Sha256Hash, TimerTask>();
+    private final HashMap<Sha256Hash, PublishAttempt> publishTimeouts = new HashMap<>();
+
+    private static final class PublishAttempt {
+        final TimerTask timeout;
+        // Peer.equals compares IPs. A replacement socket did not participate in this attempt.
+        final Set<Peer> participants = Collections.newSetFromMap(new IdentityHashMap<Peer, Boolean>());
+
+        PublishAttempt(TimerTask timeout, List<Peer> peers) {
+            this.timeout = timeout;
+            participants.addAll(peers);
+        }
+    }
 
     private boolean onlyBroadcasting = false;
     private volatile String customPeerDnsOrIp;
@@ -301,10 +315,10 @@ public class PeerManager {
         connected = new AtomicBoolean(false);
         connectedPeers = Collections.synchronizedSet(new HashSet<Peer>());
         txRelays = new HashMap<Sha256Hash, HashSet<Peer>>();
-        publishedTx = new HashMap<Sha256Hash, Tx>();
+        publishedTx = new ConcurrentHashMap<>();
         tweak = new Random().nextLong();
         for (Tx tx : published) {
-            if (tx.getBlockNo() == Tx.TX_UNCONFIRMED) {
+            if (tx.getBlockNo() == Tx.TX_UNCONFIRMED && tx.hasRequiredWitnesses()) {
                 publishedTx.put(new Sha256Hash(tx.getTxHash()), tx);
             }
         }
@@ -352,7 +366,7 @@ public class PeerManager {
                 syncStartHeight = 0;
                 List<Peer> previous = getConnectedPeers();
                 connectedPeers.clear();
-                for (TimerTask timeout : publishTimeouts.values()) timeout.cancel();
+                for (PublishAttempt attempt : publishTimeouts.values()) attempt.timeout.cancel();
                 publishTimeouts.clear();
                 // Clear before the next queued connect, without making the caller wait on the DB.
                 requestBloomFilterRecalculate();
@@ -608,8 +622,7 @@ public class PeerManager {
             Sha256Hash hash = new Sha256Hash(txHash);
             publishedTx.remove(hash);
             txRelays.remove(hash);
-            TimerTask timeout = publishTimeouts.remove(hash);
-            if (timeout != null) timeout.cancel();
+            cancelPublishTimeout(hash);
         }
     }
 
@@ -1052,8 +1065,9 @@ public class PeerManager {
                 if (registerTx(tx, Tx.TxNotificationType.txReceive, isConfirmed)) {
                     boolean isAlreadyInDb = AbstractDb.txProvider.isExist(tx.getTxHash());
 
-                    if (publishedTx.get(new Sha256Hash(tx.getTxHash())) == null) {
-                        publishedTx.put(new Sha256Hash(tx.getTxHash()), tx);
+                    // Keep recording receipts even when the parsed copy cannot be served to peers.
+                    if (tx.hasRequiredWitnesses()) {
+                        publishedTx.putIfAbsent(new Sha256Hash(tx.getTxHash()), tx);
                     }
 
                     // keep track of how many peers relay a tx, this indicates how likely it is
@@ -1457,19 +1471,22 @@ public class PeerManager {
         if (!isRunning()) {
             return null;
         }
-        final Tx tx = publishedTx.get(new Sha256Hash(txHash));
-        if (tx != null) {
+        final Sha256Hash hash = new Sha256Hash(txHash);
+        final Tx tx = publishedTx.get(hash);
+        // A disconnect can change the socket state while this request waits in the peer queue.
+        if (tx != null && byPeer.state == Peer.State.Connected) {
             requestBloomFilterRecalculate();
             executor.submitRelay(new Runnable() {
                 @Override
                 public void run() {
-                    if (!isCurrentPeer(byPeer)) return;
-                    if (txRelays.get(new Sha256Hash(txHash)) == null) {
-                        txRelays.put(new Sha256Hash(txHash), new HashSet<Peer>());
+                    if (!isCurrentPeer(byPeer) || publishedTx.get(hash) != tx) return;
+                    // A request acknowledges the announcement, not a block confirmation.
+                    PublishAttempt attempt = publishTimeouts.get(hash);
+                    if (attempt != null && attempt.participants.contains(byPeer)) {
+                        cancelPublishTimeout(hash);
                     }
-                    long count = txRelays.get(new Sha256Hash(txHash)).size();
-                    txRelays.get(new Sha256Hash(txHash)).add(byPeer);
-                    if (txRelays.get(new Sha256Hash(txHash)).size() > count) {
+                    if (txRelays.get(hash) == null) txRelays.put(hash, new HashSet<Peer>());
+                    if (txRelays.get(hash).add(byPeer)) {
                         tx.sawByPeer();
                     }
                 }
@@ -1489,7 +1506,7 @@ public class PeerManager {
     }
 
     public void publishTransaction(final Tx tx) throws PublishUnsignedTxException {
-        if (!tx.isSigned()) {
+        if (!tx.isSigned() || !tx.hasRequiredWitnesses()) {
             throw new PublishUnsignedTxException();
         }
 
@@ -1502,14 +1519,13 @@ public class PeerManager {
             public void run() {
                 // A new session re-announces publishedTx when its peers finish verification.
                 // A block may have confirmed this transaction while the announcement was queued.
-                if (!isRunning() || pendingPeerCleanups.get() != 0 || !publishedTx.containsKey(hash)) return;
-                List<Peer> peers = getConnectedPeers();
+                if (!isRunning() || pendingPeerCleanups.get() != 0 || publishedTx.get(hash) != tx) return;
+                cancelPublishTimeout(hash);
                 List<Peer> participants = new ArrayList<Peer>();
-                for (int i = 0; i < peers.size(); i++) {
-                    Peer peer = peers.get(i);
+                for (Peer peer : getConnectedPeers()) {
                     if (peer.state != Peer.State.Connected) continue;
+                    peer.sendInvMessageWithTxHash(hash);
                     participants.add(peer);
-                    if (i > 0) peer.sendInvMessageWithTxHash(hash);
                 }
                 if (!participants.isEmpty()) schedulePublishTimeout(hash, participants);
             }
@@ -1785,7 +1801,12 @@ public class PeerManager {
     }
 
 
-    private synchronized void schedulePublishTimeout(final Sha256Hash hash, final List<Peer> peers) {
+    private void cancelPublishTimeout(Sha256Hash hash) {
+        PublishAttempt attempt = publishTimeouts.remove(hash);
+        if (attempt != null) attempt.timeout.cancel();
+    }
+
+    private synchronized void schedulePublishTimeout(final Sha256Hash hash, List<Peer> peers) {
         if (!isRunning() || pendingPeerCleanups.get() != 0) return;
         TimerTask timeout = new TimerTask() {
             @Override
@@ -1794,17 +1815,17 @@ public class PeerManager {
                 executor.submit(new Runnable() {
                     @Override public void run() {
                         // cancel() cannot retract a callback that is already in the executor.
-                        if (publishTimeouts.get(hash) != expired) return;
+                        PublishAttempt attempt = publishTimeouts.get(hash);
+                        if (attempt == null || attempt.timeout != expired) return;
                         publishTimeouts.remove(hash);
-                        for (Peer peer : peers) {
-                            if (isCurrentPeer(peer)) peer.disconnect();
+                        for (Peer peer : attempt.participants) {
+                            if (isCurrentPeer(peer) && peer.state == Peer.State.Connected) peer.disconnect();
                         }
                     }
                 });
             }
         };
-        TimerTask previous = publishTimeouts.put(hash, timeout);
-        if (previous != null) previous.cancel();
+        publishTimeouts.put(hash, new PublishAttempt(timeout, peers));
         peerTimer.schedule(timeout, BitherjSettings.PROTOCOL_TIMEOUT);
     }
 

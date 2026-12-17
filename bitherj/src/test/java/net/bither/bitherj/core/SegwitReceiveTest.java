@@ -1,5 +1,7 @@
 package net.bither.bitherj.core;
 
+import net.bither.bitherj.db.AbstractDb;
+import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.exception.ProtocolException;
 import net.bither.bitherj.message.BitcoinSerializer;
 import net.bither.bitherj.message.GetDataMessage;
@@ -10,11 +12,13 @@ import net.bither.bitherj.message.NotFoundMessage;
 import net.bither.bitherj.message.VersionMessage;
 import net.bither.bitherj.script.Script;
 import net.bither.bitherj.utils.InventoryItem;
+import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.Utils;
 
 import org.junit.Test;
 
 import java.io.ByteArrayOutputStream;
+import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
@@ -113,6 +117,29 @@ public class SegwitReceiveTest {
         @Override public void sendMessage(Message message) {
             messages.add(message);
             if (message instanceof GetDataMessage) requests.addAll(((GetDataMessage) message).getItems());
+        }
+    }
+
+    @Test
+    public void witnessPeerGetsAnOrdinaryTxidAnnouncement() throws Exception {
+        RecordingPeer peer = new RecordingPeer();
+        Tx tx = new Tx();
+        tx.setTxHash(Utils.hexStringToByteArray(HASH));
+        ITxProvider saved = AbstractDb.txProvider;
+        try {
+            AbstractDb.txProvider = (ITxProvider) Proxy.newProxyInstance(getClass().getClassLoader(),
+                    new Class[]{ITxProvider.class}, (proxy, method, args) -> {
+                        assertEquals("getTxDetailByTxHash", method.getName());
+                        assertArrayEquals(tx.getTxHash(), (byte[]) args[0]);
+                        return tx;
+                    });
+            peer.sendInvMessageWithTxHash(new Sha256Hash(tx.getTxHash()));
+            assertEquals(1, peer.messages.size());
+            InventoryMessage inv = new InventoryMessage(peer.messages.get(0).bitcoinSerialize());
+            assertEquals(InventoryItem.Type.Transaction, inv.getItems().get(0).type);
+            assertArrayEquals(tx.getTxHash(), inv.getItems().get(0).hash);
+        } finally {
+            AbstractDb.txProvider = saved;
         }
     }
 

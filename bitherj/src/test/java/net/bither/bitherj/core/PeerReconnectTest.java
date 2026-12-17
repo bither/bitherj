@@ -11,12 +11,17 @@ import net.bither.bitherj.db.IPeerProvider;
 import net.bither.bitherj.db.imp.AbstractBlockProvider;
 import net.bither.bitherj.db.imp.AbstractPeerProvider;
 import net.bither.bitherj.db.imp.base.IDb;
+import net.bither.bitherj.message.GetDataMessage;
+import net.bither.bitherj.message.Message;
+import net.bither.bitherj.message.NotFoundMessage;
+import net.bither.bitherj.utils.HDAccountUtils;
 import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.Utils;
 import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
 import java.util.ArrayDeque;
@@ -86,6 +91,7 @@ public class PeerReconnectTest {
         int failures;
         int connections;
         int announcements;
+        Message reply;
         SocketPeer() throws Exception { this(1); }
         SocketPeer(int id) throws Exception { super(InetAddress.getByAddress(new byte[]{127, 0, 0, (byte) id})); }
         @Override public void connect() { state = State.Connecting; }
@@ -94,6 +100,7 @@ public class PeerReconnectTest {
         @Override public void connectFail() { failures++; }
         @Override public void connectError() { failures++; }
         @Override public void sendInvMessageWithTxHash(Sha256Hash hash) { announcements++; }
+        @Override public void sendMessage(Message message) { reply = message; }
         @Override int compareChainWork(Peer other) { return 0; }
     }
 
@@ -109,7 +116,11 @@ public class PeerReconnectTest {
                     }
                     return null;
                 });
-        manager = new PeerManager(tasks, clock, Collections.<Tx>emptyList()) {
+        manager = newManager(Collections.<Tx>emptyList());
+    }
+
+    private PeerManager newManager(List<Tx> pending) {
+        return new PeerManager(tasks, clock, pending) {
             @Override public long getLastBlockHeight() { return localHeight; }
             @Override Callable<Block> newRecoveryCandidates(int height) {
                 return () -> {
@@ -637,7 +648,10 @@ public class PeerReconnectTest {
     }
 
     private Tx outgoing() {
-        Tx tx = new Tx() { @Override public boolean isSigned() { return true; } };
+        Tx tx = new Tx() {
+            @Override public boolean isSigned() { return true; }
+            @Override public void sawByPeer() { setSawByPeerCnt(getSawByPeerCnt() + 1); }
+        };
         tx.setSource(1);
         tx.setTxHash(new byte[32]);
         return tx;
@@ -701,6 +715,185 @@ public class PeerReconnectTest {
         clock.retry.run();
         tasks.drain();
         assertEquals(Peer.State.Disconnected, next.state);
+    }
+
+    @Test public void solePeerCanRequestPaymentBeforeAnnouncementExpires() throws Exception {
+        requestAnnouncedPayment(false);
+    }
+
+    @Test public void witnessRequestReturnsPaymentAndCancelsAnnouncementTimeout() throws Exception {
+        requestAnnouncedPayment(true);
+    }
+
+    private Tx payment(byte[]... scripts) {
+        Tx tx = outgoing();
+        for (int i = 0; i < scripts.length; i++) {
+            In input = new In();
+            input.setPrevTxHash(new byte[32]);
+            input.setPrevOutSn(i);
+            tx.addInput(input);
+        }
+        tx.addOutput(10000, "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa");
+        tx.signWithSignatures(Arrays.asList(scripts));
+        return tx;
+    }
+
+    private Message requestPayment(SocketPeer peer, byte[] hash, boolean witness) throws Exception {
+        Field instance = PeerManager.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        Object saved = instance.get(null);
+        try {
+            instance.set(null, manager);
+            peer.reply = null;
+            GetDataMessage request = new GetDataMessage();
+            request.addTransaction(hash, witness);
+            peer.processMessage(new GetDataMessage(request.bitcoinSerialize()));
+            tasks.drain();
+            return peer.reply;
+        } finally {
+            instance.set(null, saved);
+        }
+    }
+
+    private void requestAnnouncedPayment(boolean witness) throws Exception {
+        SocketPeer only = connect(1);
+        Tx tx = payment(witness ? HDAccountUtils.getRedeemScript(new byte[33]) : new byte[]{0x51});
+        tx.setIsSegwitAddress(witness);
+        if (witness) tx.setWitnesses(Collections.singletonList(new byte[]{1, 1, 42}));
+        tx.setIsSigned(true);
+        manager.publishTransaction(tx);
+        tasks.drain();
+        assertEquals(1, only.announcements);
+        TimerTask expired = clock.retry;
+        assertSame(tx, requestPayment(only, tx.getTxHash(), witness));
+        Tx received = new Tx(only.reply.bitcoinSerialize());
+        assertEquals(witness, received.isSegwitTx());
+        assertArrayEquals(tx.getTxHash(), received.getTxHash());
+        assertTrue(requestPayment(only, new byte[32], witness) instanceof NotFoundMessage);
+        expired.run();
+        tasks.drain();
+        assertEquals(Peer.State.Connected, only.state);
+        assertEquals(100, manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void restoredPaymentsWithoutWitnessesAreNotAnnouncedOrServed() throws Exception {
+        // The database restores scriptSigs, but neither the witness stacks nor the SegWit flag.
+        byte[] redeem = HDAccountUtils.getRedeemScript(new byte[33]);
+        Tx segwit = payment(redeem);
+        Tx mixed = payment(new byte[]{0x51}, redeem);
+        Tx nativeInput = payment(Arrays.copyOfRange(redeem, 1, redeem.length));
+        Tx legacy = payment(new byte[]{0x51});
+        manager = newManager(Arrays.asList(segwit, mixed, nativeInput, legacy));
+        SocketPeer peer = connect(1);
+        for (Tx tx : Arrays.asList(segwit, mixed, nativeInput)) {
+            for (boolean witness : new boolean[]{true, false}) {
+                Message reply = requestPayment(peer, tx.getTxHash(), witness);
+                assertTrue(reply instanceof NotFoundMessage);
+                assertArrayEquals(tx.getTxHash(), ((NotFoundMessage) reply).getItems().get(0).hash);
+            }
+            assertEquals(0, tx.getSawByPeerCnt());
+        }
+        assertEquals(1, peer.announcements);
+        assertSame(legacy, requestPayment(peer, legacy.getTxHash(), true));
+        assertEquals(1, legacy.getSawByPeerCnt());
+        assertEquals(Peer.State.Connected, peer.state);
+    }
+
+    @Test public void completeMixedPaymentCanReplaceStrippedCopyAndSurviveReconnect() throws Exception {
+        byte[] redeem = HDAccountUtils.getRedeemScript(new byte[33]);
+        Tx stripped = payment(new byte[]{0x51}, redeem);
+        manager = newManager(Collections.singletonList(stripped));
+        SocketPeer peer = connect(1);
+        assertEquals(0, peer.announcements);
+        Tx full = payment(new byte[]{0x51}, redeem);
+        full.setIsSegwitAddress(true);
+        full.setWitnesses(Arrays.asList(new byte[]{0}, new byte[]{1, 1, 42}));
+        full.setIsSigned(true);
+        assertArrayEquals(stripped.getTxHash(), full.getTxHash());
+        manager.publishTransaction(full);
+        tasks.drain();
+        assertSame(full, requestPayment(peer, full.getTxHash(), true));
+        manager.stop();
+        SocketPeer next = connect(2);
+        assertEquals(1, next.announcements);
+        Message reply = requestPayment(next, full.getTxHash(), true);
+        assertArrayEquals(full.bitcoinSerialize(), reply.bitcoinSerialize());
+        assertTrue(new Tx(reply.bitcoinSerialize()).isSegwitTx());
+        assertEquals(0, stripped.getSawByPeerCnt());
+    }
+
+    @Test public void incompleteWitnessesCannotBePublishedOrStartATimeout() throws Exception {
+        SocketPeer peer = connect(1);
+        Tx tx = payment(HDAccountUtils.getRedeemScript(new byte[33]));
+        tx.setIsSegwitAddress(true);
+        tx.setIsSigned(true);
+        for (byte[] stack : new byte[][]{null, {}, {0}}) {
+            tx.setWitnesses(Collections.singletonList(stack));
+            try {
+                manager.publishTransaction(tx);
+                fail("Missing witness accepted");
+            } catch (PeerManager.PublishUnsignedTxException expected) {
+                assertNull(manager.requestedTransaction(peer, tx.getTxHash()));
+            }
+        }
+        tasks.drain();
+        assertEquals(0, peer.announcements);
+        assertEquals(0, clock.scheduled);
+    }
+
+    @Test public void requestCancelsAnnouncementWithoutConfirmingThePayment() throws Exception {
+        SocketPeer first = connect(1);
+        SocketPeer second = connect(2);
+        Tx tx = outgoing();
+        manager.publishTransaction(tx);
+        tasks.drain();
+        TimerTask stale = clock.retry;
+        assertEquals(1, first.announcements);
+        assertEquals(1, second.announcements);
+        assertSame(tx, manager.requestedTransaction(first, tx.getTxHash()));
+        stale.run(); // Already enqueued while the request is being processed.
+        tasks.drain();
+        assertEquals(Peer.State.Connected, first.state);
+        assertEquals(Peer.State.Connected, second.state);
+        assertSame(tx, manager.requestedTransaction(first, tx.getTxHash()));
+        tasks.drain();
+        assertEquals(1, tx.getSawByPeerCnt());
+        tasks.execute(() -> manager.removeConfirmedTransactions(Collections.singletonList(tx.getTxHash())));
+        tasks.drain();
+        assertNull(manager.requestedTransaction(first, tx.getTxHash()));
+    }
+
+    @Test public void disconnectAfterRequestDoesNotTimeOutTheOtherPeer() throws Exception {
+        SocketPeer remaining = connect(1);
+        SocketPeer requester = connect(2);
+        Tx tx = outgoing();
+        manager.publishTransaction(tx);
+        tasks.drain();
+        TimerTask expired = clock.retry;
+        assertSame(tx, manager.requestedTransaction(requester, tx.getTxHash()));
+        // The socket state can change before the peer queue handles the request.
+        requester.disconnect();
+        manager.peerDisconnected(requester, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        expired.run();
+        tasks.drain();
+        assertEquals(Peer.State.Connected, remaining.state);
+        assertSame(tx, manager.requestedTransaction(remaining, tx.getTxHash()));
+    }
+
+    @Test public void laterPeerCannotCancelAnEarlierAnnouncement() throws Exception {
+        SocketPeer original = connect(1);
+        Tx tx = outgoing();
+        manager.publishTransaction(tx);
+        tasks.drain();
+        TimerTask pending = clock.retry;
+        SocketPeer later = connect(2);
+        assertSame(tx, manager.requestedTransaction(later, tx.getTxHash()));
+        tasks.drain();
+        pending.run();
+        tasks.drain();
+        assertEquals(Peer.State.Disconnected, original.state);
+        assertEquals(Peer.State.Connected, later.state);
     }
 
     @Test public void confirmationCancelsOnlyItsOwnPublishTimeout() throws Exception {

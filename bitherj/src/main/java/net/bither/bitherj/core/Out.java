@@ -54,6 +54,8 @@ public class Out extends Message {
     private OutStatus outStatus = OutStatus.unspent;
     private String outAddress;
     private long coinDepth;
+    // HD coin selection loads outputs without their parent transactions.
+    private transient boolean pendingReceipt;
 
     private int hdAccountId = -1;
 
@@ -232,6 +234,15 @@ public class Out extends Message {
 
     public void setCoinDepth(long coinDepth) {
         this.coinDepth = coinDepth;
+    }
+
+    public boolean isPendingReceipt() {
+        return tx == null ? pendingReceipt
+                : tx.getBlockNo() == Tx.TX_UNCONFIRMED && tx.getSource() == Tx.SourceType.network.getValue();
+    }
+
+    public void setPendingReceipt(boolean pendingReceipt) {
+        this.pendingReceipt = pendingReceipt;
     }
 
     public Tx getTx() {

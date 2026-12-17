@@ -809,7 +809,7 @@ public class Peer extends PeerSocketHandler {
         log.info("{}: Received getdata message with {} items", getAddress(), getdata.getItems().size());
         ArrayList<InventoryItem> notFound = new ArrayList<InventoryItem>();
         for (InventoryItem item : getdata.getItems()) {
-            if (item.type == InventoryItem.Type.Transaction) {
+            if (item.type == InventoryItem.Type.Transaction || item.type == InventoryItem.Type.WitnessTransaction) {
                 Tx tx = PeerManager.instance().requestedTransaction(this, item.hash);
                 if (tx != null) {
                     sendMessage(tx);
@@ -1163,7 +1163,8 @@ public class Peer extends PeerSocketHandler {
         if (tx == null) {
             return;
         }
-        m.addTransaction(tx, versionMessage.isWitnessSupported());
+        // BIP 144 uses the witness flag in getdata only. Announce the ordinary txid.
+        m.addTransaction(tx, false);
         log.info("Peer {} send inv with tx {}", getPeerAddress().getHostAddress(),
                 Utils.hashToString(txHash.getBytes()));
         sendMessage(m);
