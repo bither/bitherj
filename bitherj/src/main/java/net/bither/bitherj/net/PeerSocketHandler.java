@@ -112,17 +112,21 @@ public abstract class PeerSocketHandler extends AbstractTimeoutHandler implement
      * soon as it opens
      */
     public void close() {
+        MessageWriteTarget target;
+        lock.lock();
         try {
-            lock.lock();
             if (writeTarget == null) {
                 closePending = true;
                 return;
             }
-            writeTarget.closeConnection();
-        } catch (Exception e) {
-            e.printStackTrace();
+            target = writeTarget;
         } finally {
             lock.unlock();
+        }
+        try {
+            target.closeConnection();
+        } catch (Exception e) {
+            e.printStackTrace();
         }
    }
 
