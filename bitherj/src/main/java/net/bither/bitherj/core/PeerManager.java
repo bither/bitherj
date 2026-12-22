@@ -84,7 +84,11 @@ public class PeerManager {
     private final AtomicInteger pendingPeerCleanups = new AtomicInteger();
 
     private long tweak, syncStartHeight, filterUpdateHeight;
-    private long lastRelayTime;
+    // The network thread records arrivals even while the manager is processing earlier messages.
+    private volatile long lastRelayTime;
+    // Only wallet progress on the manager executor extends the initial header download.
+    private long lastHeaderProgressNanos;
+    private boolean retriedHeaderDownload;
 //    public long earliestKeyTime;
 
     private final Object bloomFilterLock = new Object();
@@ -105,7 +109,7 @@ public class PeerManager {
     private final ConcurrentHashMap<Sha256Hash, Tx> publishedTx;
 
     private volatile boolean synchronizing;
-    private Peer downloadingPeer;
+    private volatile Peer downloadingPeer;
     // A caught-up wallet can have a verified sync target without an active download.
     private volatile Peer syncTarget;
     private volatile Peer refreshingStandby;
@@ -363,6 +367,7 @@ public class PeerManager {
                 resetPendingRecovery();
                 syncTarget = refreshingStandby = downloadingPeer = null;
                 synchronizing = false;
+                retriedHeaderDownload = false;
                 syncStartHeight = 0;
                 List<Peer> previous = getConnectedPeers();
                 connectedPeers.clear();
@@ -880,6 +885,7 @@ public class PeerManager {
         if (downloadingPeer != null && downloadingPeer != dp) {
             downloadingPeer.disconnect();
         }
+        boolean newDownload = downloadingPeer != dp || rolledBack || !synchronizing;
         downloadingPeer = dp;
         connected.set(true);
 
@@ -897,6 +903,7 @@ public class PeerManager {
         if (getLastBlockHeight() < dp.getVersionLastBlockHeight()) {
 
             lastRelayTime = System.currentTimeMillis();
+            if (newDownload) resetHeaderRetry();
             synchronizing = true;
 
             scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT);
@@ -912,8 +919,14 @@ public class PeerManager {
         }
     }
 
+    private void resetHeaderRetry() {
+        retriedHeaderDownload = false;
+        lastHeaderProgressNanos = nanoTime();
+    }
+
     private void syncStopped() {
         synchronizing = false;
+        retriedHeaderDownload = false;
         syncStartHeight = 0;
 
         for (Peer p : getConnectedPeers()) { // after syncing, load filters and get mempools from the
@@ -1264,12 +1277,26 @@ public class PeerManager {
                     int relayedCount = BlockChain.getInstance().relayedBlockHeadersForMainChain
                             (blocks);
                     if (relayedCount == blocks.size()) {
+                        // The accepted count includes headers already on the wallet's main chain.
+                        boolean advanced = oldLastBlock == null || getLastBlockHeight() > oldLastBlock.getBlockNo();
+                        if (advanced) resetHeaderRetry();
+                        boolean wasDownloading = fromPeer == downloadingPeer && fromPeer.getSynchronising();
                         for (Block block : blocks) fromPeer.recordAcceptedHeader(block);
                         rememberHeaders(fromPeer);
                         reconsiderSyncTarget(fromPeer);
-                        if (getLastBlockHeight() < fromPeer.getVersionLastBlockHeight()) {
-                            fromPeer.sendGetHeadersMessage(Arrays.asList(blocks.get(blocks.size() - 1).getBlockHash(),
-                                    blocks.get(0).getBlockHash()), null);
+                        if (wasDownloading && fromPeer == downloadingPeer
+                                && getLastBlockHeight() < fromPeer.getVersionLastBlockHeight()) {
+                            if (advanced) {
+                                fromPeer.sendGetHeadersMessage(Arrays.asList(blocks.get(blocks.size() - 1).getBlockHash(),
+                                        blocks.get(0).getBlockHash()), null);
+                            } else if (!retriedHeaderDownload) {
+                                retriedHeaderDownload = true;
+                                requestChainFrom(fromPeer);
+                            } else {
+                                log.info("Peer {} repeated known headers, disconnecting", fromPeer.getPeerAddress());
+                                fromPeer.disconnect();
+                                return;
+                            }
                         }
                         log.info("Peer {} relay {} block headers OK, last block No.{}, " +
                                 "" + "total block: {}", fromPeer.getPeerAddress().getHostAddress
@@ -1341,6 +1368,8 @@ public class PeerManager {
                         return;
                     }
                     if (BlockChain.getInstance().relayedBlock(block)) {
+                        if (oldLastBlock != null && getLastBlockHeight() > oldLastBlock.getBlockNo()
+                                && !doneSyncFromSPV()) resetHeaderRetry();
                         fromPeer.recordAcceptedHeader(block);
                         rememberHeaders(fromPeer);
                         reconsiderSyncTarget(fromPeer);
@@ -1418,8 +1447,10 @@ public class PeerManager {
                         for (Block block : blockList) fromPeer.deferBlockRequest(block);
                         return;
                     }
+                    long previousHeight = getLastBlockHeight();
                     int relayedCnt = BlockChain.getInstance().relayedBlocks(blockList);
                     if (relayedCnt > 0) {
+                        if (getLastBlockHeight() > previousHeight && !doneSyncFromSPV()) resetHeaderRetry();
                         for (Block block : blockList) {
                             removeConfirmedTransactions(block.getTxHashes());
                             fromPeer.recordAcceptedHeader(block);
@@ -1565,14 +1596,16 @@ public class PeerManager {
             filterUpdateHeight = getLastBlockHeight();
             filterFpRate = BloomFilter.DEFAULT_BLOOM_FILTER_FP_RATE;
 
-            if (downloadingPeer != null && filterUpdateHeight + 500 < downloadingPeer.getVersionLastBlockHeight()) {
+            // A disconnect may clear the download peer while the network thread builds the filter.
+            Peer download = downloadingPeer;
+            if (download != null && filterUpdateHeight + 500 < download.getVersionLastBlockHeight()) {
                 filterFpRate = BloomFilter.BLOOM_REDUCED_FALSEPOSITIVE_RATE; // lower false
                 // positive rate during chain sync
-            } else if (downloadingPeer != null && filterUpdateHeight < downloadingPeer
+            } else if (download != null && filterUpdateHeight < download
                     .getVersionLastBlockHeight()) { // partially
                 // lower fp rate if we're nearly synced
                 filterFpRate -= (BloomFilter.DEFAULT_BLOOM_FILTER_FP_RATE - BloomFilter
-                        .BLOOM_REDUCED_FALSEPOSITIVE_RATE) * (downloadingPeer
+                        .BLOOM_REDUCED_FALSEPOSITIVE_RATE) * (download
                         .getVersionLastBlockHeight() - filterUpdateHeight) / BitherjSettings
                         .BLOCK_DIFFICULTY_INTERVAL;
             }
@@ -1763,15 +1796,15 @@ public class PeerManager {
     }
 
     private void syncTimeout() {
-        long now = System.currentTimeMillis();
         if (downloadingPeer != null && downloadingPeer.checkingHeaders()) {
             // The header request has its own socket timeout.
             scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT);
             return;
         }
-        if (now - lastRelayTime < BitherjSettings.PROTOCOL_TIMEOUT) { // the download peer
-            // relayed something in time, so restart timer
-            scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT - (now - lastRelayTime));
+        long elapsed = doneSyncFromSPV() ? System.currentTimeMillis() - lastRelayTime
+                : TimeUnit.NANOSECONDS.toMillis(nanoTime() - lastHeaderProgressNanos);
+        if (elapsed < BitherjSettings.PROTOCOL_TIMEOUT) {
+            scheduleTimeoutTimer(BitherjSettings.PROTOCOL_TIMEOUT - elapsed);
         } else {
             if (downloadingPeer != null) {
                 log.warn("{} chain sync time out", downloadingPeer.getPeerAddress()
@@ -1789,13 +1822,21 @@ public class PeerManager {
         }
     }
 
+    Timer newSyncTimer() {
+        return new Timer();
+    }
+
     private void scheduleTimeoutTimer(long delay) {
         cancelTimeoutTimer();
-        syncTimeOutTimer = new Timer();
-        syncTimeOutTimer.schedule(new TimerTask() {
+        final Timer timer = newSyncTimer();
+        syncTimeOutTimer = timer;
+        timer.schedule(new TimerTask() {
             @Override
             public void run() {
-                syncTimeout();
+                // Process earlier relays first. A restart or handoff may have replaced this timer.
+                executor.submit(() -> {
+                    if (syncTimeOutTimer == timer && isCurrentPeer(downloadingPeer)) syncTimeout();
+                });
             }
         }, delay);
     }
