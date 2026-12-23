@@ -17,6 +17,7 @@ import net.bither.bitherj.db.imp.base.IDb;
 import net.bither.bitherj.message.GetBlocksMessage;
 import net.bither.bitherj.message.GetDataMessage;
 import net.bither.bitherj.message.GetHeadersMessage;
+import net.bither.bitherj.message.HeadersMessage;
 import net.bither.bitherj.message.Message;
 import net.bither.bitherj.message.NotFoundMessage;
 import net.bither.bitherj.utils.HDAccountUtils;
@@ -103,17 +104,23 @@ public class PeerReconnectTest {
         int failures;
         int connections;
         int announcements;
+        boolean disconnectedUnderPeerLock;
         Message reply;
         SocketPeer() throws Exception { this(1); }
         SocketPeer(int id) throws Exception { super(InetAddress.getByAddress(new byte[]{127, 0, 0, (byte) id})); }
         @Override public void connect() { state = State.Connecting; }
-        @Override public void disconnect() { state = State.Disconnected; }
+        @Override public void disconnect() {
+            disconnectedUnderPeerLock = Thread.holdsLock(this);
+            state = State.Disconnected;
+        }
         @Override public void connectSucceed() { connections++; }
         @Override public void connectFail() { failures++; }
         @Override public void connectError() { failures++; }
         @Override public void sendInvMessageWithTxHash(Sha256Hash hash) { announcements++; }
         @Override public void sendMessage(Message message) { reply = message; }
-        @Override int compareChainWork(Peer other) { return 0; }
+        @Override int compareChainWork(Peer other) {
+            return verifiedHeaders() == null || other.verifiedHeaders() == null ? 0 : super.compareChainWork(other);
+        }
     }
 
     @Before public void setUp() {
@@ -610,6 +617,168 @@ public class PeerReconnectTest {
         tasks.drain();
     }
 
+    private long recheck(SocketPeer peer, boolean fromRelay, Block... response) throws Exception {
+        return recheck(peer, fromRelay ? new MainnetHeadersTest.TestHeader(wallet.start, 42) : null, response);
+    }
+
+    private long recheck(SocketPeer peer, Block relayed, Block... response) throws Exception {
+        Field instance = PeerManager.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        Object saved = instance.get(null);
+        try {
+            instance.set(null, manager);
+            if (relayed != null) relayHeaders(peer, relayed);
+            else peer.requestHeaderCheck();
+            assertTrue(peer.reply instanceof GetHeadersMessage);
+            assertTrue(peer.checkingHeaders());
+            long heightDuringCheck = manager.getVerifiedSyncHeight();
+            peer.processMessage(new HeadersMessage(response));
+            tasks.drain();
+            assertFalse(peer.checkingHeaders());
+            return heightDuringCheck;
+        } finally {
+            instance.set(null, saved);
+        }
+    }
+
+    @Test public void repeatedRelayChecksSwitchToStandbyWithoutExcludingTheAddress() throws Exception {
+        SocketPeer active = startHeaderDownload();
+        relayHeaders(active, wallet.first, wallet.tip);
+        SocketPeer standby = connectHeaderPeer(2);
+        standby.pingTime = 50;
+        assertEquals(-1, recheck(active, true, wallet.tip));
+        assertEquals(Peer.State.Connected, active.state);
+        assertEquals(-1, recheck(active, true, wallet.tip));
+        assertEquals(Peer.State.Disconnected, active.state);
+        assertFalse(active.disconnectedUnderPeerLock);
+        manager.peerDisconnected(active, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        assertEquals(wallet.tip.getBlockNo(), manager.getVerifiedSyncHeight());
+        assertFalse(manager.isWaitingForBlocks());
+        assertEquals(1, acceptedPeers(standby, new SocketPeer(1)).size());
+
+        now += TimeUnit.SECONDS.toNanos(10);
+        SocketPeer returning = connectHeaderPeer(1);
+        // Even a faster returning peer cannot take over an equally strong, established target.
+        returning.pingTime = 1;
+        assertEquals(wallet.tip.getBlockNo(), recheck(returning, true, wallet.tip));
+        assertEquals(Peer.State.Connected, returning.state);
+        assertEquals(wallet.tip.getBlockNo(), recheck(returning, true, wallet.tip));
+        assertEquals(Peer.State.Disconnected, returning.state);
+        assertEquals(wallet.tip.getBlockNo(), manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void normalHeaderProgressAndStrongerProofEachResetRelayChecks() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        SocketPeer peer = connectPeer(1, wallet.start, wallet.first);
+        relayHeaders(peer, wallet.first);
+        recheck(peer, true, wallet.first);
+        relayHeaders(peer, wallet.tip);
+        assertEquals(wallet.tip.getBlockNo(), peer.getVersionLastBlockHeight());
+        recheck(peer, true, wallet.tip);
+        assertEquals(Peer.State.Connected, peer.state);
+        Block next = new MainnetHeadersTest.TestHeader(wallet.tip, 3);
+        recheck(peer, true, wallet.tip, next);
+        recheck(peer, true, next);
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(next.getBlockNo(), manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void walletHeadersBetweenGapsResetRelayChecksWithTheSameProof() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        Block next = new MainnetHeadersTest.TestHeader(wallet.tip, 3);
+        SocketPeer peer = connectPeer(1, wallet.start, wallet.first, wallet.tip, next);
+        // Each out-of-order header is missing its parent locally, but both are in the proof.
+        assertEquals(-1, recheck(peer, wallet.tip, next));
+        relayHeaders(peer, wallet.first);
+        assertEquals(wallet.height + 1, manager.getLastBlockHeight());
+        assertEquals(-1, recheck(peer, next, next));
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(next.getBlockNo(), manager.getVerifiedSyncHeight());
+        relayHeaders(peer, wallet.tip, next);
+        assertEquals(next.getBlockNo(), manager.getLastBlockHeight());
+        assertFalse(manager.isWaitingForBlocks());
+    }
+
+    @Test public void singleFilteredBlockResetsRelayChecksOnlyOnProgress() throws Exception {
+        checkFilteredRelayProgress(false);
+    }
+
+    @Test public void batchedFilteredBlocksResetRelayChecksOnlyOnProgress() throws Exception {
+        stubTxConfirmation();
+        checkFilteredRelayProgress(true);
+    }
+
+    private void checkFilteredRelayProgress(boolean batch) throws Exception {
+        SocketPeer peer = startDownload(true);
+        recheck(peer, true, wallet.tip);
+        wallet.first.setTxHashes(Collections.<byte[]>emptyList());
+        Runnable relay = batch ? () -> manager.relayedBlocks(peer, Collections.singletonList(wallet.first))
+                : () -> manager.relayedBlock(peer, wallet.first);
+        relay.run();
+        tasks.drain();
+        assertEquals(wallet.height + 1, manager.getLastBlockHeight());
+        recheck(peer, true, wallet.tip);
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(wallet.tip.getBlockNo(), manager.getVerifiedSyncHeight());
+        relay.run(); // Replaying the same block must not reset the count.
+        tasks.drain();
+        assertEquals(1, wallet.writes);
+        recheck(peer, true, wallet.tip);
+        assertEquals(Peer.State.Disconnected, peer.state);
+    }
+
+    @Test public void progressFromAnotherPeerDoesNotResetRelayChecks() throws Exception {
+        SocketPeer active = startDownload(true);
+        SocketPeer standby = connectHeaderPeer(2);
+        recheck(active, true, wallet.tip);
+        wallet.first.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlock(standby, wallet.first);
+        tasks.drain();
+        assertEquals(wallet.height + 1, manager.getLastBlockHeight());
+        assertEquals(Peer.State.Connected, active.state);
+        recheck(active, true, wallet.tip);
+        assertEquals(Peer.State.Disconnected, active.state);
+    }
+
+    @Test public void requestedRefreshDoesNotCountAndNoStandbyKeepsSendingBlocked() throws Exception {
+        SocketPeer peer = startHeaderDownload();
+        recheck(peer, false, wallet.tip);
+        recheck(peer, false, wallet.tip);
+        recheck(peer, true, wallet.tip);
+        assertEquals(Peer.State.Connected, peer.state);
+        recheck(peer, true, wallet.tip);
+        assertEquals(Peer.State.Disconnected, peer.state);
+        manager.peerDisconnected(peer, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        assertEquals(-1, manager.getVerifiedSyncHeight());
+        assertFalse(manager.isConnected());
+    }
+
+    @Test public void equalWorkRetainsTargetButStrongerForkCanTakeOver() throws Exception {
+        initDownload(new HeaderWallet(), true);
+        SocketPeer active = connectPeer(1, wallet.start, wallet.first);
+        active.pingTime = 50;
+        SocketPeer standby = connectPeer(2, wallet.start, wallet.first);
+        assertSame(active, manager.getDownloadingPeer());
+        Block fork = new MainnetHeadersTest.TestHeader(wallet.start, 4);
+        Block next = new MainnetHeadersTest.TestHeader(fork, 5);
+        recheck(standby, true, wallet.start, fork, next);
+        assertSame(standby, manager.getDownloadingPeer());
+        assertEquals(next.getBlockNo(), manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void standbyWithMeasuredPingWinsOverUnknownPingOnEqualWork() throws Exception {
+        SocketPeer active = startHeaderDownload();
+        SocketPeer measured = connectHeaderPeer(2);
+        measured.pingTime = 50;
+        connectHeaderPeer(3);
+        active.disconnect();
+        manager.peerDisconnected(active, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        assertSame(measured, manager.getDownloadingPeer());
+    }
+
     @Test public void repeatedKnownHeadersRetryFromWalletTipThenSwitchWithoutExcludingPeer() throws Exception {
         SocketPeer active = startHeaderDownload();
         SocketPeer standby = connectHeaderPeer(2);
@@ -696,18 +865,17 @@ public class PeerReconnectTest {
         checkFilteredBlockProgress(false);
     }
 
+    private void stubTxConfirmation() {
+        AbstractDb.txProvider = (ITxProvider) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{ITxProvider.class}, (proxy, method, args) -> {
+                    assertEquals("confirmTx", method.getName());
+                    return null;
+                });
+    }
+
     @Test public void batchedFilteredBlockResetsHeaderTimeoutAndRetry() throws Exception {
-        ITxProvider saved = AbstractDb.txProvider;
-        try {
-            AbstractDb.txProvider = (ITxProvider) Proxy.newProxyInstance(getClass().getClassLoader(),
-                    new Class[]{ITxProvider.class}, (proxy, method, args) -> {
-                        assertEquals("confirmTx", method.getName());
-                        return null;
-                    });
-            checkFilteredBlockProgress(true);
-        } finally {
-            AbstractDb.txProvider = saved;
-        }
+        stubTxConfirmation();
+        checkFilteredBlockProgress(true);
     }
 
     private void checkFilteredBlockProgress(boolean batch) throws Exception {

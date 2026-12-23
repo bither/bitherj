@@ -802,6 +802,10 @@ public class PeerManager {
                         peer.connectSucceed();
                     } else if (!peer.finishHeaderCheck(refreshed)) {
                         return;
+                    } else if (peer.repeatedRelayChecksWithoutProgress()) {
+                        // Let the usual disconnect handler select a standby without excluding this address.
+                        peer.disconnect();
+                        return;
                     }
                     if (peer == refreshingStandby && peer.needsHeaderRefresh) {
                         refreshStandby(bestVerifiedPeer());
@@ -1222,12 +1226,18 @@ public class PeerManager {
             if (candidate.state != Peer.State.Connected || candidate.needsHeaderRefresh
                     || (candidate != downloadingPeer && candidate.checkingHeaders())) continue;
             int work = best == null ? 1 : candidate.compareChainWork(best);
-            if (work > 0 || (work == 0 && (candidate == downloadingPeer
-                    || (best != downloadingPeer && candidate.pingTime < best.pingTime)))) {
+            if (work > 0 || (work == 0 && preferOnEqualWork(candidate, best))) {
                 best = candidate;
             }
         }
         return best;
+    }
+
+    private boolean preferOnEqualWork(Peer candidate, Peer best) {
+        if (candidate == downloadingPeer || best == downloadingPeer) return candidate == downloadingPeer;
+        if (candidate == syncTarget || best == syncTarget) return candidate == syncTarget;
+        long ping = candidate.pingTime, bestPing = best.pingTime;
+        return ping > 0 && (bestPing <= 0 || ping < bestPing);
     }
 
     // A connected peer can legitimately switch tips. Verify its new proof before changing wallet history.
@@ -1235,7 +1245,7 @@ public class PeerManager {
         if (peer.state != Peer.State.Connected || peer.checkingHeaders()) return false;
         if (peer.needsHeaderRefresh) {
             blocks.get(0).verifyHeader();
-            peer.requestHeaderCheck();
+            peer.requestRelayHeaderCheck();
             return false;
         }
         Peer best = bestVerifiedPeer();
@@ -1256,7 +1266,7 @@ public class PeerManager {
                     if (stored == null) {
                         if (localTip != null && localTip.getBlockNo() >= proof.firstHeight) {
                             block.verifyHeader();
-                            peer.requestHeaderCheck();
+                            peer.requestRelayHeaderCheck();
                         } else {
                             requestChainFrom(peer);
                         }
@@ -1267,18 +1277,18 @@ public class PeerManager {
             }
             if (!proof.matches(block.getBlockPrev(), height) || !proof.matches(block.getBlockHash(), height + 1)) {
                 block.verifyHeader();
-                peer.requestHeaderCheck();
+                peer.requestRelayHeaderCheck();
                 return false;
             }
             MainnetHeaders bestProof = best.verifiedHeaders();
             if (best != peer && (!bestProof.matches(block.getBlockPrev(), height)
                     || !bestProof.matches(block.getBlockHash(), height + 1))) {
-                if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
+                if (height + 1 > proof.tip().getBlockNo()) peer.requestRelayHeaderCheck();
                 return false;
             }
             if (localTip != null && height + 1 >= proof.firstHeight && height < localTip.getBlockNo()
                     && AbstractDb.blockProvider.getMainChainBlock(block.getBlockHash()) == null) {
-                if (height + 1 > proof.tip().getBlockNo()) peer.requestHeaderCheck();
+                if (height + 1 > proof.tip().getBlockNo()) peer.requestRelayHeaderCheck();
                 return false;
             }
             parent = block;
@@ -1331,7 +1341,10 @@ public class PeerManager {
                     if (relayedCount == blocks.size()) {
                         // The accepted count includes headers already on the wallet's main chain.
                         boolean advanced = oldLastBlock == null || getLastBlockHeight() > oldLastBlock.getBlockNo();
-                        if (advanced) resetHeaderRetry();
+                        if (advanced) {
+                            fromPeer.recordWalletProgress();
+                            resetHeaderRetry();
+                        }
                         boolean wasDownloading = fromPeer == downloadingPeer && fromPeer.getSynchronising();
                         for (Block block : blocks) fromPeer.recordAcceptedHeader(block);
                         rememberHeaders(fromPeer);
@@ -1420,8 +1433,10 @@ public class PeerManager {
                         return;
                     }
                     if (BlockChain.getInstance().relayedBlock(block)) {
-                        if (oldLastBlock != null && getLastBlockHeight() > oldLastBlock.getBlockNo()
-                                && !doneSyncFromSPV()) resetHeaderRetry();
+                        if (oldLastBlock != null && getLastBlockHeight() > oldLastBlock.getBlockNo()) {
+                            fromPeer.recordWalletProgress();
+                            if (!doneSyncFromSPV()) resetHeaderRetry();
+                        }
                         fromPeer.recordAcceptedHeader(block);
                         rememberHeaders(fromPeer);
                         reconsiderSyncTarget(fromPeer);
@@ -1502,7 +1517,10 @@ public class PeerManager {
                     long previousHeight = getLastBlockHeight();
                     int relayedCnt = BlockChain.getInstance().relayedBlocks(blockList);
                     if (relayedCnt > 0) {
-                        if (getLastBlockHeight() > previousHeight && !doneSyncFromSPV()) resetHeaderRetry();
+                        if (getLastBlockHeight() > previousHeight) {
+                            fromPeer.recordWalletProgress();
+                            if (!doneSyncFromSPV()) resetHeaderRetry();
+                        }
                         for (Block block : blockList) {
                             removeConfirmedTransactions(block.getTxHashes());
                             fromPeer.recordAcceptedHeader(block);

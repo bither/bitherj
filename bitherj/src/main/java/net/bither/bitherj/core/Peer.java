@@ -105,6 +105,7 @@ public class Peer extends PeerSocketHandler {
     private MainnetHeaders probeBase;
     private List<byte[]> probeLocators;
     private boolean retriedEmptyProbe;
+    private int relayChecksSinceProgress;
     private volatile MainnetHeaders pendingHeaders;
     private volatile boolean headersSubmitted;
     volatile boolean needsHeaderRefresh;
@@ -190,6 +191,7 @@ public class Peer extends PeerSocketHandler {
             rejectedReplay = false;
             probeBase = null;
             probeLocators = null;
+            relayChecksSinceProgress = 0;
             pendingHeaders = null;
             headersSubmitted = false;
             versionLastBlockHeight = 0;
@@ -907,7 +909,15 @@ public class Peer extends PeerSocketHandler {
         sendMessage(new GetHeadersMessage(locators, Sha256Hash.ZERO_HASH.getBytes()));
     }
 
-    synchronized void requestHeaderCheck() {
+    void requestHeaderCheck() {
+        requestHeaderCheck(false);
+    }
+
+    void requestRelayHeaderCheck() {
+        requestHeaderCheck(true);
+    }
+
+    private synchronized void requestHeaderCheck(boolean fromRelay) {
         if (pendingHeaders != null || state == State.Disconnected) return;
         headersSubmitted = false;
         probeBase = initialCheck != null ? initialCheck : PeerManager.instance().cachedHeaders();
@@ -918,6 +928,7 @@ public class Peer extends PeerSocketHandler {
         probeLocators = probeBase.locators();
         retriedEmptyProbe = false;
         pendingHeaders = probeBase.restart();
+        if (fromRelay) relayChecksSinceProgress++;
         setTimeoutEnabled(true);
         setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
         sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
@@ -1002,7 +1013,9 @@ public class Peer extends PeerSocketHandler {
 
     synchronized boolean finishHeaderCheck(MainnetHeaders candidate) {
         if (candidate != pendingHeaders) return false;
-        needsHeaderRefresh = verifiedHeaders != null && candidate.compareWork(verifiedHeaders) <= 0
+        boolean advanced = verifiedHeaders == null || candidate.compareWork(verifiedHeaders) > 0;
+        if (advanced) relayChecksSinceProgress = 0;
+        needsHeaderRefresh = !advanced
                 && !Arrays.equals(candidate.tip().getBlockHash(), verifiedHeaders.tip().getBlockHash());
         if (!needsHeaderRefresh) {
             verifiedHeaders = candidate;
@@ -1013,13 +1026,24 @@ public class Peer extends PeerSocketHandler {
         return true;
     }
 
+    // Only evaluated after the manager has accepted the response to the current check.
+    boolean repeatedRelayChecksWithoutProgress() {
+        return relayChecksSinceProgress >= 2;
+    }
+
     MainnetHeaders verifiedHeaders() {
         return verifiedHeaders;
+    }
+
+    // The wallet can catch up within a proof whose tip has not changed.
+    void recordWalletProgress() {
+        relayChecksSinceProgress = 0;
     }
 
     void recordAcceptedHeader(Block block) {
         if (verifiedHeaders.followsTip(block)) {
             verifiedHeaders.append(block);
+            relayChecksSinceProgress = 0;
             versionLastBlockHeight = block.getBlockNo();
         }
     }
