@@ -439,6 +439,53 @@ public class HDAccount extends Address {
                 && hasSegwitAddresses(AbstractHD.PathType.INTERNAL_BIP49_PATH);
     }
 
+    private boolean emptyBranch(AbstractHD.PathType path) {
+        return AbstractDb.hdAccountAddressProvider.allGeneratedAddressCount(hdSeedId, path) == 0
+                && nextAddressIndex(path) == 0;
+    }
+
+    public boolean needsMonitoredSegwitRepair() {
+        if (hasPrivKey()) return false;
+        try {
+            byte[] external = branchPub(AbstractHD.PathType.EXTERNAL_BIP49_PATH);
+            byte[] internal = branchPub(AbstractHD.PathType.INTERNAL_BIP49_PATH);
+            return external != null && external.length == 65 && internal != null && internal.length == 65
+                    && (emptyBranch(AbstractHD.PathType.EXTERNAL_BIP49_PATH)
+                    || emptyBranch(AbstractHD.PathType.INTERNAL_BIP49_PATH));
+        } catch (RuntimeException e) {
+            // Never interpret a failed database read as an empty branch.
+            log.warn("Could not check monitored HD addresses", e);
+            return false;
+        }
+    }
+
+    // An empty branch has no address to cross-check. Verify the original cold wallet's
+    // monitor QR against all four stored branch keys before restoring missing batches.
+    public synchronized boolean repairMonitoredSegwitAddresses(DeterministicKey regular, DeterministicKey segwit) {
+        if (regular == null || segwit == null || !regular.isPubKeyOnly() || !segwit.isPubKeyOnly()
+                || !needsMonitoredSegwitRepair() || Arrays.equals(regular.getPubKeyExtended(), segwit.getPubKeyExtended())) {
+            return false;
+        }
+        List<HDAccountAddress> batch = new ArrayList<>();
+        for (AbstractHD.PathType path : AbstractHD.PathType.values()) {
+            DeterministicKey root = getChainRootKey(path.isSegwit() ? segwit : regular,
+                    path.isExternal() ? AbstractHD.PathType.EXTERNAL_ROOT_PATH : AbstractHD.PathType.INTERNAL_ROOT_PATH);
+            if (!Arrays.equals(root.getPubKeyExtended(), branchPub(path))) return false;
+            if (path == AbstractHD.PathType.EXTERNAL_ROOT_PATH
+                    && !root.deriveSoftened(0).toAddress().equals(getFirstAddressFromDb())) return false;
+            if (!emptyBranch(path)) {
+                if (verifiedAddress(path, 0) == null) return false;
+                continue;
+            }
+            // Import may have stopped before even the regular batches were written.
+            // Leave every recovered address unsynced so history is checked on restart.
+            for (int i = 0; i < LOOK_AHEAD_SIZE; i++) {
+                batch.add(new HDAccountAddress(root.deriveSoftened(i).getPubKey(), path, i, false, hdSeedId));
+            }
+        }
+        return !batch.isEmpty() && insertMissingAddresses(AbstractDb.hdAccountAddressProvider, batch);
+    }
+
     private boolean hasSegwitAddresses(AbstractHD.PathType path) {
         int next = nextAddressIndex(path);
         return verifiedAddress(path, next) != null && AbstractDb.hdAccountAddressProvider
@@ -489,6 +536,11 @@ public class HDAccount extends Address {
             log.warn("Invalid SegWit public key for {}", path);
             return false;
         }
+        if (!insertMissingAddresses(provider, batch)) return false;
+        return missing.size() > 1 || !missing.contains(next + (LOOK_AHEAD_SIZE - 1));
+    }
+
+    private boolean insertMissingAddresses(IHDAccountAddressProvider provider, List<HDAccountAddress> batch) {
         // An address can already exist at a different index, even outside this window.
         List<String> candidates = new ArrayList<>(batch.size());
         for (HDAccountAddress address : batch) candidates.add(address.getAddress());
@@ -496,7 +548,7 @@ public class HDAccount extends Address {
             if (!provider.getBelongAccountAddresses(candidates).isEmpty()) return false;
             provider.addAddress(batch);
         }
-        return missing.size() > 1 || !missing.contains(next + (LOOK_AHEAD_SIZE - 1));
+        return true;
     }
 
     public synchronized void addSegwitPub(CharSequence password) {
