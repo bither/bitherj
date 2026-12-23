@@ -30,6 +30,9 @@ import java.io.File;
 
 public class TestImplAbstractApp extends AbstractApp {
     private CookieStore cookieStore = new BasicCookieStore();
+    String committedResumeRecord;
+    boolean failCommit;
+    RuntimeException commitFailure;
 
     public BlockChain newBlockChain() {
         return new BlockChain();
@@ -45,6 +48,16 @@ public class TestImplAbstractApp extends AbstractApp {
         return new ISetting() {
             private boolean downloadSpvFinish = true;
             private boolean doneSyncFromSpv = true;
+            private String resumeRecord;
+
+            @Override public String getMainnetResumeRecord() { return resumeRecord; }
+            @Override public void setMainnetResumeRecord(String record) { resumeRecord = record; }
+            @Override public boolean commitMainnetResumeRecord(String record) {
+                if (commitFailure != null) throw commitFailure;
+                if (failCommit) return false;
+                committedResumeRecord = resumeRecord = record;
+                return true;
+            }
 
             @Override
             public BitherjSettings.AppMode getAppMode() {

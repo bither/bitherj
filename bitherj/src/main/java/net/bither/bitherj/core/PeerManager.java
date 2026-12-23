@@ -117,6 +117,7 @@ public class PeerManager {
     private volatile MainnetHeaders cachedHeaders;
     private Callable<Block> recoveryCandidates;
     private boolean retryReplay;
+    private int filteredReplayTarget;
     private String savedRecord;
     private int suggestedHeight;
     private InetAddress reportingPeer;
@@ -150,8 +151,12 @@ public class PeerManager {
         if (cachedHeaders != null || AbstractDb.blockProvider == null) return;
         try {
             String record = AbstractApp.bitherjSetting.getMainnetResumeRecord();
-            if (record != null && record.length() == 200) {
-                cachedHeaders = MainnetHeaders.restore(Utils.hexStringToByteArray(record), AbstractDb.blockProvider);
+            if (record != null && (record.length() == 200 || record.length() == 208)) {
+                byte[] bytes = Utils.hexStringToByteArray(record);
+                if (!doneSyncFromSPV()) {
+                    filteredReplayTarget = MainnetHeaders.pendingReplayTarget(bytes, AbstractDb.blockProvider);
+                }
+                cachedHeaders = MainnetHeaders.restore(bytes, AbstractDb.blockProvider);
                 if (cachedHeaders != null) savedRecord = record;
             }
         } catch (RuntimeException e) {
@@ -241,6 +246,9 @@ public class PeerManager {
                     }
                 } else if (cachedHeaders != null && cachedHeaders.needsReplay()) {
                     proof.saveReplay(AbstractDb.blockProvider);
+                    if (!doneSyncFromSPV()) {
+                        filteredReplayTarget = Math.max(filteredReplayTarget, proof.filteredReplayTarget());
+                    }
                     cachedHeaders = proof;
                     recoveryCandidates = null;
                     retryReplay = false;
@@ -254,12 +262,33 @@ public class PeerManager {
         });
     }
 
+    // Once rollback removes the stale tip, a restart can no longer infer that transactions
+    // need to be scanned. Commit the common ancestor and target on the manager executor first.
+    private boolean commitReplayBeforeRollback(MainnetHeaders proof, int start) {
+        try {
+            Block parent = AbstractDb.blockProvider.getMainChainBlockByHeight(start);
+            if (parent == null || parent.getBlockNo() != start
+                    || !Arrays.equals(parent.calculateHash(), parent.getBlockHash())) return false;
+            byte[] bytes = proof.resumeRecord(parent, proof.tip().getBlockNo());
+            if (bytes == null) return false;
+            String record = Utils.bytesToHexString(bytes);
+            if (!AbstractApp.bitherjSetting.commitMainnetResumeRecord(record)) return false;
+            savedRecord = record;
+            return true;
+        } catch (RuntimeException failure) {
+            log.warn("Could not persist the pending block scan", failure);
+            return false;
+        }
+    }
+
     private void rememberHeaders(Peer peer) {
         MainnetHeaders proof = peer.verifiedHeaders();
         if (cachedHeaders == null || proof.compareWork(cachedHeaders) > 0) cachedHeaders = proof;
         try {
-            byte[] bytes = proof.resumeRecord(BlockChain.getInstance().getLastBlock());
+            Block local = BlockChain.getInstance().getLastBlock();
+            byte[] bytes = proof.resumeRecord(local, filteredReplayTarget);
             if (bytes == null) return;
+            if (local.getBlockNo() >= filteredReplayTarget) filteredReplayTarget = 0;
             if (!AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
                 AbstractApp.bitherjSetting.setDownloadSpvFinish(true);
                 AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(true);
@@ -831,7 +860,8 @@ public class PeerManager {
         boolean rolledBack = false;
         while (dp != null && localTip != null) {
             int start = dp.verifiedHeaders().syncStartHeight(localTip, AbstractDb.blockProvider);
-            if (start < 0 || (start > dp.getVersionLastBlockHeight()
+            if (start < 0 || dp.getVersionLastBlockHeight() < filteredReplayTarget
+                    || (start > dp.getVersionLastBlockHeight()
                     && !AbstractApp.bitherjSetting.getDownloadSpvFinish())) {
                 dp.needsHeaderRefresh = true;
                 dp = bestVerifiedPeer();
@@ -839,8 +869,25 @@ public class PeerManager {
             }
             if (start < localTip.getBlockNo()) {
                 syncTarget = null;
+                if (!doneSyncFromSPV()) {
+                    boolean committed = commitReplayBeforeRollback(dp.verifiedHeaders(), start);
+                    if (!isCurrentPeer(dp) || chain.getLastBlock() != localTip) return;
+                    if (!committed) {
+                        if (AbstractApp.bitherjSetting.getDownloadSpvFinish()) {
+                            dp.disconnectForStorageFailure();
+                        } else {
+                            stop();
+                            AbstractApp.notificationService.sendBroadcastGetSpvBlockComplete(false);
+                        }
+                        return;
+                    }
+                }
                 if (!chain.rollbackBlock(start)) return;
                 rolledBack = true;
+            }
+            // A restart after repairing the gap can leave only the rollback to do.
+            if (filteredReplayTarget > 0 || (rolledBack && !doneSyncFromSPV())) {
+                filteredReplayTarget = dp.verifiedHeaders().tip().getBlockNo();
             }
             break;
         }
@@ -971,7 +1018,7 @@ public class PeerManager {
                 }
                 if (reason == Peer.DisconnectReason.NoneProtocol) {
                     peer.connectError();
-                } else {
+                } else if (reason != Peer.DisconnectReason.LocalStorage) {
                     peer.connectFail();
                 }
                 if (peer.verifiedHeaders() == null || reason == Peer.DisconnectReason.NoneProtocol) connectFailure++;
@@ -1115,9 +1162,14 @@ public class PeerManager {
         });
     }
 
+    // Rolling back a restored tip unconfirms its transactions. Headers alone cannot reconfirm them.
+    private boolean needsFilteredBlocks() {
+        return filteredReplayTarget > 0 || doneSyncFromSPV();
+    }
+
     private void requestChainFrom(Peer peer) {
         List<byte[]> locators = BlockChain.getInstance().getBlockLocatorArray();
-        if (doneSyncFromSPV()) {
+        if (needsFilteredBlocks()) {
             peer.sendGetBlocksMessage(locators, null);
         } else {
             peer.sendGetHeadersMessage(locators, null);
@@ -1125,7 +1177,7 @@ public class PeerManager {
     }
 
     private void requestMoreFilteredBlocks(Peer peer, Block lastReceived) {
-        if (doneSyncFromSPV() && (downloadingPeer == null || downloadingPeer == peer)) {
+        if (needsFilteredBlocks() && (downloadingPeer == null || downloadingPeer == peer)) {
             peer.sendGetBlocksMessage(Arrays.asList(lastReceived.getBlockHash(),
                     BlockChain.getInstance().getBlockLocatorArray().get(0)), null);
         }
@@ -1265,7 +1317,7 @@ public class PeerManager {
 //                }
                 try {
                     if (!verifyRelayedBlocks(blocks, fromPeer)) return;
-                    if (doneSyncFromSPV()) {
+                    if (needsFilteredBlocks()) {
                         // A late header response can update the proof. Only filtered blocks advance the wallet.
                         long previousHeight = fromPeer.getVersionLastBlockHeight();
                         for (Block block : blocks) fromPeer.recordAcceptedHeader(block);

@@ -89,9 +89,10 @@ final class MainnetHeaders {
     private final BigInteger initialWork;
     private Block tip;
     private BigInteger work;
-    // Only a partial backup needs full headers until a peer proves the retained tip.
+    // Only a partial backup needs full headers until a peer proves the retained history.
     private Block restoreTip;
     private List<Block> replay;
+    private int filteredReplayTarget;
 
     MainnetHeaders(Block anchor) {
         this(anchor, BigInteger.ZERO);
@@ -235,20 +236,31 @@ final class MainnetHeaders {
         int height = restoreTip.getBlockNo();
         int start = height - height % INTERVAL;
         if (tip == null || tip.getBlockNo() < height || !unchangedTip(db.getLastBlock()) ||
-                !matches(restoreTip.getBlockHash(), height) || replay.size() != height - start)
+                replay.size() != height - start)
             throw new VerificationException("Peer did not prove the unchanged wallet tip");
+        // Leave a stale tip in place for normal reorganisation. Only a stronger fork
+        // at its stored parent can justify repairing the shared history first.
+        boolean fork = !matches(restoreTip.getBlockHash(), height);
+        if (fork && (height <= firstHeight || !matches(restoreTip.getBlockPrev(), height - 1)
+                || syncStartHeight(restoreTip, db) != height - 1))
+            throw new VerificationException("Peer did not prove a stronger fork at the wallet tip");
         Block boundary = db.getMainChainBlockByHeight(start);
         boolean hasBoundary = fromStoredBlock(boundary) != null;
         if (hasBoundary && !matches(boundary.getBlockHash(), start))
             throw new VerificationException("Wallet boundary changed during recovery");
         boolean[] present = new boolean[height - start + 1];
-        for (Block stored : db.getBlocksFrom(start)) {
+        int after = fork ? firstHeight - 1 : start;
+        for (Block stored : db.getBlocksFrom(after)) {
             if (!stored.isMain()) continue;
-            if (stored.getBlockNo() <= start || stored.getBlockNo() > height
-                    || !matches(stored.getBlockHash(), stored.getBlockNo())
+            int h = stored.getBlockNo();
+            if (fork && h == height) {
+                if (!unchangedTip(stored)) throw new VerificationException("Wallet tip changed during recovery");
+                continue;
+            }
+            if (h <= after || h > height || !matches(stored.getBlockHash(), h)
                     || !Arrays.equals(stored.calculateHash(), stored.getBlockHash()))
                 throw new VerificationException("Peer conflicts with wallet history");
-            present[stored.getBlockNo() - start] = true;
+            if (h > start) present[h - start] = true;
         }
         // Fill the gap from the tip down. An interrupted repair can retry until the boundary is present.
         for (int i = replay.size() - 1; i > 0; i--) {
@@ -263,6 +275,11 @@ final class MainnetHeaders {
         if (!hasBoundary) saveBoundary(db, boundary, replay.get(0));
         replay = null;
         restoreTip = null;
+        if (fork) filteredReplayTarget = tip.getBlockNo();
+    }
+
+    int filteredReplayTarget() {
+        return filteredReplayTarget;
     }
 
     byte[] anchorParent() {
@@ -303,9 +320,13 @@ final class MainnetHeaders {
             throw new VerificationException("Invalid mainnet header height");
         int height = firstHeight + size;
         if (needsReplay()) {
-            boolean atTip = height == restoreTip.getBlockNo();
-            if (atTip != Arrays.equals(header.getBlockHash(), restoreTip.getBlockHash()))
-                throw new VerificationException("Peer replay disagrees with the wallet tip or its height");
+            if (height == restoreTip.getBlockNo()) {
+                // A sibling still has to win the work comparison in saveReplay().
+                if (!Arrays.equals(header.getBlockPrev(), restoreTip.getBlockPrev()))
+                    throw new VerificationException("Peer replay disagrees with the wallet tip's parent");
+            } else if (Arrays.equals(header.getBlockHash(), restoreTip.getBlockHash())) {
+                throw new VerificationException("Wallet tip replayed at the wrong height");
+            }
         }
         if (tip == null) {
             if (!followsTip(header) || !Arrays.equals(header.getBlockHash(), anchor.getBlockHash())) {
@@ -398,24 +419,56 @@ final class MainnetHeaders {
     private static final int RECORD_SIZE = 4 + 32 + 32;
 
     byte[] resumeRecord(Block local) {
-        if (tip == null || local == null || !local.isMain() || local.getBlockNo() < firstHeight || local.getBlockNo() > tip.getBlockNo()
-                || !matches(local.getBlockHash(), local.getBlockNo())) return null;
+        return resumeRecord(local, 0);
+    }
+
+    // Only an unfinished fork replay needs an extra height. Normal records stay byte-for-byte compatible.
+    byte[] resumeRecord(Block local, int filteredUntil) {
+        if (tip == null || local == null || !local.isMain()) return null;
         int height = local.getBlockNo();
+        // The anchor commits to its parent hash, but not its cumulative work. Zero work lets
+        // pendingReplayTarget recover the scan while restore rejects it as a header proof.
+        boolean parentOnly = height == firstHeight - 1 && filteredUntil > height;
+        if ((height < firstHeight && !parentOnly) || height > tip.getBlockNo()
+                || !matches(local.getBlockHash(), height)) return null;
         int start = Math.max(firstHeight, height - height % INTERVAL - INTERVAL);
-        byte[] cumulative = workAt(start - firstHeight).toByteArray();
+        byte[] cumulative = (parentOnly ? BigInteger.ZERO : workAt(start - firstHeight)).toByteArray();
         if (cumulative.length > 32) return null;
-        ByteBuffer record = ByteBuffer.allocate(RECORD_SIZE + 32);
+        int size = RECORD_SIZE + (filteredUntil > height ? 4 : 0);
+        ByteBuffer record = ByteBuffer.allocate(size + 32);
         record.putInt(local.getBlockNo()).put(local.getBlockHash());
         record.position(RECORD_SIZE - cumulative.length);
         record.put(cumulative);
-        record.put(Utils.doubleDigest(record.array(), 0, RECORD_SIZE));
+        if (filteredUntil > height) record.putInt(filteredUntil);
+        record.put(Utils.doubleDigest(record.array(), 0, size));
         return record.array();
     }
 
+    private static boolean validResumeRecord(byte[] record) {
+        if (record == null) return false;
+        int size = record.length - HASH_SIZE;
+        return (size == RECORD_SIZE || size == RECORD_SIZE + 4) &&
+                Arrays.equals(Utils.doubleDigest(record, 0, size), Arrays.copyOfRange(record, size, record.length));
+    }
+
+    // A gap or a newer wallet tip invalidates the cached proof, but not a pending scan
+    // anchored to a block still on the wallet's main chain.
+    static int pendingReplayTarget(byte[] record, IBlockProvider db) {
+        if (record == null || record.length != RECORD_SIZE + 4 + HASH_SIZE || !validResumeRecord(record)) return 0;
+        ByteBuffer data = ByteBuffer.wrap(record);
+        int height = data.getInt(), target = data.getInt(RECORD_SIZE);
+        Block tip = db.getLastBlock();
+        if (tip == null || height <= 0 || height > tip.getBlockNo() || target <= tip.getBlockNo()) return 0;
+        Block stored = height == tip.getBlockNo() ? tip : db.getMainChainBlockByHeight(height);
+        byte[] hash = new byte[HASH_SIZE];
+        data.get(hash);
+        return stored != null && stored.isMain() && stored.getBlockNo() == height
+                && Arrays.equals(hash, stored.getBlockHash()) && Arrays.equals(hash, stored.calculateHash())
+                ? target : 0;
+    }
+
     static MainnetHeaders restore(byte[] record, IBlockProvider db) {
-        if (record == null || record.length != RECORD_SIZE + 32 ||
-                !Arrays.equals(Utils.doubleDigest(record, 0, RECORD_SIZE),
-                        Arrays.copyOfRange(record, RECORD_SIZE, record.length))) return null;
+        if (!validResumeRecord(record)) return null;
         ByteBuffer data = ByteBuffer.wrap(record);
         int height = data.getInt();
         byte[] hash = new byte[32], anchorWork = new byte[32];
@@ -439,8 +492,10 @@ final class MainnetHeaders {
             if (block.getBlockNo() != proof.firstHeight + proof.size) return null;
             proof.append(block);
         }
-        return proof != null && proof.tip.getBlockNo() == height &&
-                Arrays.equals(hash, proof.tip.getBlockHash()) ? proof : null;
+        if (proof == null || proof.tip.getBlockNo() != height ||
+                !Arrays.equals(hash, proof.tip.getBlockHash())) return null;
+        if (record.length > RECORD_SIZE + HASH_SIZE) proof.filteredReplayTarget = data.getInt();
+        return proof;
     }
 
     // Return the local height for a common chain or the common ancestor of a stronger fork.

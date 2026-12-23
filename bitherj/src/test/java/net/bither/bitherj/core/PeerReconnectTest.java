@@ -51,6 +51,8 @@ public class PeerReconnectTest {
     private final ISetting savedSetting = AbstractApp.bitherjSetting;
     private final NotificationService savedNotifications = AbstractApp.notificationService;
     private final IBlockProvider savedBlocks = AbstractDb.blockProvider;
+    private final ITxProvider savedTxs = AbstractDb.txProvider;
+    private final TestImplAbstractApp app = new TestImplAbstractApp();
     private final Tasks tasks = new Tasks();
     private final RetryClock clock = new RetryClock();
     private RetryClock syncClock;
@@ -64,7 +66,7 @@ public class PeerReconnectTest {
     private int lookups;
     private long now;
     private long localHeight;
-    private HeaderWallet wallet;
+    private MainnetHeadersTest.Wallet wallet;
     private Block savedTip;
 
     private static class Tasks extends PeerManager.PeerManagerExecutorService {
@@ -115,7 +117,7 @@ public class PeerReconnectTest {
     }
 
     @Before public void setUp() {
-        AbstractApp.bitherjSetting = new TestImplAbstractApp().initSetting();
+        AbstractApp.bitherjSetting = app.initSetting();
         AbstractApp.notificationService = (NotificationService) Proxy.newProxyInstance(
                 NotificationService.class.getClassLoader(), new Class[]{NotificationService.class},
                 (proxy, method, args) -> {
@@ -161,6 +163,7 @@ public class PeerReconnectTest {
         AbstractApp.bitherjSetting = savedSetting;
         AbstractApp.notificationService = savedNotifications;
         AbstractDb.blockProvider = savedBlocks;
+        AbstractDb.txProvider = savedTxs;
     }
 
     private static class SingleBlockWallet extends AbstractBlockProvider {
@@ -216,10 +219,22 @@ public class PeerReconnectTest {
     }
 
     private SocketPeer startDownload(boolean spvDone) throws Exception {
+        initDownload(new HeaderWallet(), spvDone);
+        SocketPeer active = connectHeaderPeer(1);
+        assertSame(active, manager.getDownloadingPeer());
+        assertEquals(spvDone ? GetBlocksMessage.class : GetHeadersMessage.class, active.reply.getClass());
+        return active;
+    }
+
+    private void initDownload(MainnetHeadersTest.Wallet db, boolean spvDone) {
         AbstractApp.bitherjSetting.setBitherjDoneSyncFromSpv(spvDone);
-        AbstractDb.blockProvider = wallet = new HeaderWallet();
+        AbstractDb.blockProvider = wallet = db;
         savedTip = BlockChain.getInstance().lastBlock;
-        BlockChain.getInstance().lastBlock = wallet.start;
+        BlockChain.getInstance().lastBlock = db.getLastBlock();
+        newDownloadManager();
+    }
+
+    private void newDownloadManager() {
         manager = new PeerManager(tasks, clock, Collections.<Tx>emptyList()) {
             @Override long nanoTime() { return now; }
             @Override Timer newSyncTimer() {
@@ -229,28 +244,364 @@ public class PeerReconnectTest {
             @Override Set<Peer> bestPeers() { return Collections.singleton(result); }
             @Override public BloomFilter bloomFilterForPeer(Peer peer) { return null; }
         };
-        SocketPeer active = connectHeaderPeer(1);
-        assertSame(active, manager.getDownloadingPeer());
-        assertTrue(spvDone ? active.reply instanceof GetBlocksMessage : active.reply instanceof GetHeadersMessage);
-        return active;
     }
 
-    private SocketPeer connectHeaderPeer(int id) throws Exception {
+    private SocketPeer connectPeer(int id, Block... headers) throws Exception {
         SocketPeer peer = new SocketPeer(id);
         result = peer;
         if (manager.isRunning()) manager.requestReconnectNow();
         else manager.start();
         tasks.drain();
-        MainnetHeaders proof = new MainnetHeaders(wallet.start);
-        for (Block block : Arrays.asList(wallet.start, wallet.first, wallet.tip)) proof.append(block);
+        finishHandshake(peer, headers);
+        return peer;
+    }
+
+    private void finishHandshake(Peer peer, Block... headers) throws Exception {
+        MainnetHeaders proof = manager.cachedHeaders().restart();
+        for (Block block : headers) proof.append(block);
         Field pending = Peer.class.getDeclaredField("pendingHeaders");
         pending.setAccessible(true);
         pending.set(peer, proof);
-        assertTrue(peer.finishHeaderCheck(proof));
-        peer.state = Peer.State.Connected;
-        manager.peerConnected(peer);
+        Field instance = PeerManager.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        Object saved = instance.get(null);
+        try {
+            instance.set(null, manager);
+            if (proof.needsReplay()) manager.verifyRestoredHeaders(peer, proof);
+            else peer.finishInitialHeaders(proof);
+            tasks.drain();
+        } finally {
+            instance.set(null, saved);
+        }
+    }
+
+    private SocketPeer connectHeaderPeer(int id) throws Exception {
+        return connectPeer(id, wallet.start, wallet.first, wallet.tip);
+    }
+
+    private Tx trackStaleTransaction(MainnetHeadersTest.ForkWallet db) {
+        Tx tx = new Tx();
+        db.stale.setBlockRoot(tx.getTxHash());
+        tx.setBlockNo(db.stale.getBlockNo());
+        AbstractDb.txProvider = (ITxProvider) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{ITxProvider.class}, (proxy, method, args) -> {
+                    int height = (Integer) args[0];
+                    if (method.getName().equals("unConfirmTxByBlockNo")) {
+                        assertEquals(db.stale.getBlockNo(), height);
+                        tx.setBlockNo(Tx.TX_UNCONFIRMED);
+                    } else {
+                        assertEquals("confirmTx", method.getName());
+                        for (Object hash : (List<?>) args[1]) {
+                            if (Arrays.equals(tx.getTxHash(), (byte[]) hash)) tx.setBlockNo(height);
+                        }
+                    }
+                    return null;
+                });
+        return tx;
+    }
+
+    @Test public void restoredForkWaitsForFilteredBlocksAndReconfirmsOnlyMatchingTransactions() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        AbstractApp.bitherjSetting.setDownloadSpvFinish(false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        SocketPeer peer = connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        assertSame(db.tip, db.getLastBlock());
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertArrayEquals(db.tip.getBlockHash(), ((GetBlocksMessage) peer.reply).getLocator().get(0));
+        relayHeaders(peer, db.replacement, next);
+        assertSame(db.tip, db.getLastBlock());
+        assertFalse(manager.doneSyncFromSPV());
+
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlock(peer, db.replacement, true);
         tasks.drain();
-        return peer;
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertArrayEquals(db.replacement.getBlockHash(), ((GetBlocksMessage) peer.reply).getLocator().get(0));
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertFalse(manager.doneSyncFromSPV());
+
+        finishWithMatchingTx(peer, next, tx);
+    }
+
+    private void finishWithMatchingTx(SocketPeer peer, Block next, Tx tx) throws Exception {
+        next.setTxHashes(Collections.singletonList(tx.getTxHash()));
+        manager.relayedBlocks(peer, Collections.singletonList(next));
+        tasks.drain();
+        assertSame(next, wallet.getLastBlock());
+        assertEquals(wallet.height + 4, tx.getBlockNo());
+        assertTrue(manager.doneSyncFromSPV());
+        assertFalse(manager.isWaitingForBlocks());
+        assertEquals(200, AbstractApp.bitherjSetting.getMainnetResumeRecord().length());
+    }
+
+    @Test public void restartAfterGapRepairBeforeRollbackStillReconfirmsTransactions() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        Tx tx = trackStaleTransaction(db);
+        MainnetHeaders proof = db.replay();
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        proof.append(next);
+        proof.saveReplay(db);
+        assertSame(db.stale, db.getLastBlock());
+
+        // The app exited before the queued peerConnected callback could roll back the tip.
+        initDownload(db, false);
+        assertNull(AbstractApp.bitherjSetting.getMainnetResumeRecord());
+        SocketPeer peer = connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        assertSame(db.tip, db.getLastBlock());
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(peer, Collections.singletonList(db.replacement));
+        tasks.drain();
+        finishWithMatchingTx(peer, next, tx);
+    }
+
+    @Test public void restartImmediatelyAfterRollbackUsesTheRecordCommittedBeforeDeletion() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet() {
+            @Override public void removeBlock(byte[] hash) {
+                assertNotNull("Deleting the stale tip without a durable replay target", app.committedResumeRecord);
+                super.removeBlock(hash);
+            }
+        };
+        initDownload(db, false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertSame(db.tip, db.getLastBlock());
+        manager.stop();
+        tasks.drain();
+
+        // Only the synchronous write survived. No later preference update reached disk.
+        AbstractApp.bitherjSetting.setMainnetResumeRecord(app.committedResumeRecord);
+        newDownloadManager();
+        SocketPeer peer = connectPeer(2, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertArrayEquals(db.tip.getBlockHash(), ((GetBlocksMessage) peer.reply).getLocator().get(0));
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(peer, Collections.singletonList(db.replacement));
+        tasks.drain();
+        finishWithMatchingTx(peer, next, tx);
+    }
+
+    @Test public void failedReplayCommitLeavesTheWalletIntactAndAllowsRetry() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        AbstractApp.bitherjSetting.setDownloadSpvFinish(false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        for (int i = 1; i <= 2; i++) {
+            app.failCommit = i == 1;
+            app.commitFailure = i == 2 ? new IllegalStateException("Storage unavailable") : null;
+            connectPeer(i, db.start, db.first, db.tip, db.replacement, next);
+            assertSame(db.stale, db.getLastBlock());
+            assertSame(db.stale, BlockChain.getInstance().getLastBlock());
+            assertEquals(db.stale.getBlockNo(), tx.getBlockNo());
+            assertFalse(manager.isRunning());
+            assertFalse(manager.doneSyncFromSPV());
+            assertNull(app.committedResumeRecord);
+            assertNull(AbstractApp.bitherjSetting.getMainnetResumeRecord());
+        }
+        app.commitFailure = null;
+        SocketPeer peer = connectPeer(3, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(Arrays.asList(false, false, true), restoreResults);
+        assertSame(db.tip, db.getLastBlock());
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+    }
+
+    @Test public void backgroundReplayCommitFailureCanRetryOnReconnect() throws Exception {
+        app.failCommit = true;
+        assertBackgroundReplayRetry();
+    }
+
+    @Test public void backgroundReplayCommitExceptionKeepsTheCachedPeer() throws Exception {
+        app.commitFailure = new IllegalStateException("Storage unavailable");
+        assertBackgroundReplayRetry();
+    }
+
+    private void assertBackgroundReplayRetry() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        SocketPeer retry = new SocketPeer(1);
+        // Stub the transport but exercise the real disconnect and peer removal callbacks.
+        Peer failed = new Peer(retry.getPeerAddress()) {
+            @Override public void connect() { state = State.Connecting; }
+            @Override public void sendMessage(Message message) {}
+            @Override public void close() { connectionClosed(); }
+        };
+        List<InetAddress> cache = new ArrayList<>(Collections.singletonList(retry.getPeerAddress()));
+        IPeerProvider saved = AbstractDb.peerProvider;
+        AbstractDb.peerProvider = new AbstractPeerProvider() {
+            @Override public void connectSucceed(InetAddress address) {}
+            @Override public void removePeer(InetAddress address) { cache.remove(address); }
+            @Override public IDb getReadDb() { throw new AssertionError(); }
+            @Override public IDb getWriteDb() { throw new AssertionError(); }
+        };
+        try {
+            result = failed;
+            manager.start();
+            tasks.drain();
+            finishHandshake(failed, db.start, db.first, db.tip, db.replacement, next);
+            assertEquals(Collections.singletonList(retry.getPeerAddress()), cache);
+        } finally {
+            AbstractDb.peerProvider = saved;
+        }
+        assertEquals(Peer.State.Disconnected, failed.state);
+        assertTrue(manager.getConnectedPeers().isEmpty());
+        assertSame(db.stale, db.getLastBlock());
+        assertEquals(db.stale.getBlockNo(), tx.getBlockNo());
+        assertTrue(manager.isRunning());
+        assertTrue(restoreResults.isEmpty());
+        assertNotNull(clock.retry);
+        assertEquals(5000, clock.delay);
+
+        app.failCommit = false;
+        app.commitFailure = null;
+        result = retry;
+        now += TimeUnit.MILLISECONDS.toNanos(clock.delay);
+        clock.retry.run();
+        tasks.drain();
+        assertSame(retry, manager.getConnectedPeers().get(0));
+        finishHandshake(retry, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(GetBlocksMessage.class, retry.reply.getClass());
+        assertSame(db.tip, db.getLastBlock());
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(retry, Collections.singletonList(db.replacement));
+        tasks.drain();
+        finishWithMatchingTx(retry, next, tx);
+    }
+
+    @Test public void completedSpvRollbackDoesNotRequireAReplayCommit() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, true);
+        app.failCommit = true;
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        SocketPeer peer = connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertSame(db.tip, db.getLastBlock());
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertEquals(200, AbstractApp.bitherjSetting.getMainnetResumeRecord().length());
+    }
+
+    @Test public void pendingReplaySurvivesDatabaseProgressBeyondTheSavedRecord() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        SocketPeer first = connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        String record = AbstractApp.bitherjSetting.getMainnetResumeRecord();
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(first, Collections.singletonList(db.replacement));
+        tasks.drain();
+        assertSame(db.replacement, db.getLastBlock());
+        assertNull(MainnetHeaders.restore(Utils.hexStringToByteArray(record), db));
+        manager.stop();
+        tasks.drain();
+
+        // SQLite committed the first page before the new preferences reached disk.
+        AbstractApp.bitherjSetting.setMainnetResumeRecord(record);
+        newDownloadManager();
+        SocketPeer peer = connectPeer(2, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertArrayEquals(db.replacement.getBlockHash(), ((GetBlocksMessage) peer.reply).getLocator().get(0));
+        assertFalse(manager.doneSyncFromSPV());
+        finishWithMatchingTx(peer, next, tx);
+    }
+
+    @Test public void repairingAnotherGapDoesNotDiscardAPendingReplay() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        next.setBlockRoot(tx.getTxHash());
+        connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        manager.stop();
+        tasks.drain();
+        db.rows.remove(db.height + 1);
+        assertNull(MainnetHeaders.restore(Utils.hexStringToByteArray(
+                AbstractApp.bitherjSetting.getMainnetResumeRecord()), db));
+        newDownloadManager();
+        SocketPeer peer = connectPeer(2, db.start, db.first, db.tip, db.replacement, next);
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(peer, Collections.singletonList(db.replacement));
+        tasks.drain();
+        finishWithMatchingTx(peer, next, tx);
+    }
+
+    @Test public void restoredForkSurvivesRestartAndWaitsForANewerPeerWithoutReconfirmingADroppedTx() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        Tx tx = trackStaleTransaction(db);
+        Block next = new MainnetHeadersTest.TestHeader(db.replacement, 3);
+        connectPeer(1, db.start, db.first, db.tip, db.replacement, next);
+        assertSame(db.tip, db.getLastBlock());
+        manager.stop();
+        tasks.drain();
+        newDownloadManager();
+        connectPeer(2, db.start, db.first, db.tip);
+        assertFalse(manager.doneSyncFromSPV());
+        assertEquals(-1, manager.getVerifiedSyncHeight());
+
+        Block newer = new MainnetHeadersTest.TestHeader(next, 4);
+        SocketPeer peer = connectPeer(3, db.start, db.first, db.tip, db.replacement, next, newer);
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        peer.reply = null;
+        db.replacement.setTxHashes(Collections.<byte[]>emptyList());
+        next.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlocks(peer, Arrays.asList(db.replacement, next), true);
+        tasks.drain();
+        assertEquals(GetBlocksMessage.class, peer.reply.getClass());
+        assertFalse(manager.doneSyncFromSPV());
+        newer.setTxHashes(Collections.<byte[]>emptyList());
+        manager.relayedBlock(peer, newer);
+        tasks.drain();
+        assertEquals(Tx.TX_UNCONFIRMED, tx.getBlockNo());
+        assertTrue(manager.doneSyncFromSPV());
+        assertEquals(200, AbstractApp.bitherjSetting.getMainnetResumeRecord().length());
+    }
+
+    @Test public void upgradingWithALegacyRecordContinuesHeaderSyncFromTheStoredTip() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        db.rows.tailMap(db.height, false).clear();
+        db.rows.put(db.first.getBlockNo(), db.first);
+        initDownload(db, false);
+        AbstractApp.bitherjSetting.setMainnetResumeRecord(MainnetHeadersTest.LEGACY_RECORD);
+        SocketPeer peer = connectPeer(1, db.start, db.first, db.tip);
+        assertEquals(GetHeadersMessage.class, peer.reply.getClass());
+        assertArrayEquals(db.first.getBlockHash(), ((GetHeadersMessage) peer.reply).getLocator().get(0));
+        assertEquals(0, db.writes);
+        relayHeaders(peer, db.tip);
+        assertSame(db.tip, db.getLastBlock());
+        assertTrue(manager.doneSyncFromSPV());
+        assertNull(app.committedResumeRecord);
+        assertEquals(200, AbstractApp.bitherjSetting.getMainnetResumeRecord().length());
+    }
+
+    @Test public void restoredGapWithoutRollbackStillUsesInitialHeaderSync() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        initDownload(db, false);
+        Block next = new MainnetHeadersTest.TestHeader(db.stale, 3);
+        SocketPeer peer = connectPeer(1, db.start, db.first, db.tip, db.stale, next);
+        assertSame(db.stale, db.getLastBlock());
+        assertTrue(peer.reply instanceof GetHeadersMessage);
+        assertFalse(manager.doneSyncFromSPV());
+        relayHeaders(peer, next);
+        assertSame(next, db.getLastBlock());
+        assertTrue(manager.doneSyncFromSPV());
     }
 
     private void relayHeaders(SocketPeer peer, Block... blocks) throws Exception {
@@ -964,6 +1315,9 @@ public class PeerReconnectTest {
         manager.peerDisconnected(aboveLimit, Peer.DisconnectReason.Timeout);
         manager.peerDisconnected(normal, Peer.DisconnectReason.Normal);
         tasks.drain();
+        assertEquals(1, atLimit.failures);
+        assertEquals(1, aboveLimit.failures);
+        assertEquals(1, normal.failures);
         aboveLimit.setPeerAddress(normal.getPeerAddress());
         assertEquals(Arrays.asList(atLimit, normal),
                 acceptedPeers(source, new SocketPeer(2), new SocketPeer(3), new SocketPeer(4)));

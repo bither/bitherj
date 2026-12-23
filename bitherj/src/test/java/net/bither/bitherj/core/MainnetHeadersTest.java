@@ -8,8 +8,10 @@ import net.bither.bitherj.utils.Utils;
 
 import org.junit.Test;
 
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.TreeMap;
 
 import static org.junit.Assert.assertArrayEquals;
 import static org.junit.Assert.assertEquals;
@@ -30,6 +32,11 @@ public class MainnetHeadersTest {
     static final String FIRST =
             "00e0612bcc45f3139f1d66c4581387c98d8e7f218b9eb49e184101000000000000000000"
             + "1e43326b22ada439afa59d595f75c5e76a1043fb4c3a9f581b23e740f4fca35f4a16096ba3f00117dc1d2d22";
+    // Produced by the old 100-byte writer for PERIOD_START followed by FIRST.
+    static final String LEGACY_RECORD =
+            "000EEB611F88F4B7D44CDA00AEE0636D4CC52E5FA40D3BCD90A300000000000000000000"
+            + "0000000000000000000000000000000000000000000083F5AA9F279172C836FA"
+            + "7C83C502F2AB1410BC9AD7ECE5A3C29179B7EF202EA5CB5EB4CF017E55466947";
     private static final String SECOND =
             "00e016281f88f4b7d44cda00aee0636d4cc52e5fa40d3bcd90a300000000000000000000"
             + "1d94b6699456192d35c49b0838b3d37b257f1e13f0ae4b283c5b54396e605c2f3d17096ba3f001172b2c468a";
@@ -48,7 +55,7 @@ public class MainnetHeadersTest {
     };
 
     // Use synthetic headers for long chains, keeping real hashes, linkage and difficulty checks.
-    private static class TestHeader extends Block {
+    static class TestHeader extends Block {
         boolean checked;
 
         TestHeader(Block previous, int nonce) {
@@ -302,6 +309,127 @@ public class MainnetHeadersTest {
         assertFalse(MainnetHeaders.fromWallet(db, NO_DOWNLOAD).needsReplay());
     }
 
+    // The wallet lost H+1 but retained the common parent H+2 and a stale tip H+3.
+    static class ForkWallet extends Wallet {
+        final TreeMap<Integer, Block> rows = new TreeMap<>();
+        final Block stale = new TestHeader(tip, 1);
+        final Block replacement = new TestHeader(tip, 2);
+
+        ForkWallet() {
+            start = periodStart();
+            start.setMain(true);
+            stale.setBlockNo(height + 3);
+            for (Block block : Arrays.asList(start, tip, stale)) rows.put(block.getBlockNo(), block);
+        }
+
+        MainnetHeaders replay() throws Exception {
+            MainnetHeaders proof = MainnetHeaders.fromWallet(this, NO_DOWNLOAD).restart();
+            assertTrue(proof.needsReplay());
+            for (Block block : Arrays.asList(start, first, tip, replacement)) proof.append(block);
+            return proof;
+        }
+
+        void assertRejected(MainnetHeaders proof) {
+            TreeMap<Integer, Block> before = new TreeMap<>(rows);
+            try {
+                proof.saveReplay(this);
+                org.junit.Assert.fail("Unproven fork repaired the wallet");
+            } catch (VerificationException expected) {
+                assertTrue(proof.needsReplay());
+                assertEquals(0, writes);
+                assertEquals(before, rows);
+            }
+        }
+
+        public Block getLastBlock() { return rows.lastEntry().getValue(); }
+        public Block getMainChainBlockByHeight(int h) { return rows.get(h); }
+        public Block getBlock(byte[] hash) { return getMainChainBlock(hash); }
+        public Block getMainChainBlock(byte[] hash) {
+            for (Block block : rows.values()) if (Arrays.equals(block.getBlockHash(), hash)) return block;
+            return null;
+        }
+        public List<Block> getBlocksFrom(int h) {
+            return new ArrayList<>(rows.tailMap(h, false).descendingMap().values());
+        }
+        public void addBlock(Block block) {
+            assertTrue(block.isMain());
+            assertNull(rows.put(block.getBlockNo(), block));
+            writes++;
+        }
+        public void addBlocks(List<Block> blocks) { for (Block block : blocks) addBlock(block); }
+        public void removeBlock(byte[] hash) { rows.remove(getMainChainBlock(hash).getBlockNo()); }
+        public void cleanOldBlock() {}
+        public Block getLastOrphanBlock() { return null; }
+        public int getBlockCount() { return rows.size(); }
+    }
+
+    @Test public void repairGapBeforeReorganizingOnlyTheStaleTip() throws Exception {
+        ForkWallet db = new ForkWallet();
+        MainnetHeaders proof = db.replay();
+        Block next = new TestHeader(db.replacement, 3);
+        proof.append(next);
+        proof.saveReplay(db);
+        assertFalse(proof.needsReplay());
+        assertEquals(1, db.writes);
+        assertArrayEquals(db.first.getBlockHash(), db.rows.get(db.height + 1).getBlockHash());
+        assertSame(db.stale, db.getLastBlock());
+        assertEquals(db.height + 2, proof.syncStartHeight(db.getLastBlock(), db));
+        assertEquals(next.getBlockNo(), proof.filteredReplayTarget());
+    }
+
+    @Test public void replayRequiresStrictlyMoreWorkEvenForALongerFork() throws Exception {
+        ForkWallet equal = new ForkWallet();
+        equal.assertRejected(equal.replay());
+
+        ForkWallet weaker = new ForkWallet();
+        weaker.stale.setBlockBits(0x17008000L);
+        weaker.stale.setBlockHash(weaker.stale.calculateHash());
+        MainnetHeaders proof = weaker.replay();
+        proof.append(new TestHeader(weaker.replacement, 3));
+        weaker.assertRejected(proof);
+    }
+
+    @Test public void replayCannotReplaceAMissingOrConflictingParent() throws Exception {
+        ForkWallet db = new ForkWallet();
+        db.rows.remove(db.height + 2);
+        MainnetHeaders proof = db.replay();
+        proof.append(new TestHeader(db.replacement, 3));
+        db.assertRejected(proof);
+        Block conflict = new TestHeader(db.first, 4);
+        conflict.setBlockNo(db.height + 2);
+        db.rows.put(db.height + 2, conflict);
+        db.assertRejected(proof);
+    }
+
+    @Test public void replayRejectsAForkBelowTheWalletTip() throws Exception {
+        ForkWallet db = new ForkWallet();
+        MainnetHeaders proof = MainnetHeaders.fromWallet(db, NO_DOWNLOAD).restart();
+        proof.append(db.start);
+        proof.append(db.first);
+        Block otherParent = new TestHeader(db.first, 4);
+        proof.append(otherParent);
+        try {
+            proof.append(new TestHeader(otherParent, 5));
+            org.junit.Assert.fail("Replay accepted a different parent for the wallet tip");
+        } catch (VerificationException expected) {
+            assertSame(otherParent, proof.tip());
+            assertEquals(0, db.writes);
+        }
+    }
+
+    @Test public void replayRejectsChangedHistoryOrTipBeforeWriting() throws Exception {
+        ForkWallet db = new ForkWallet();
+        MainnetHeaders proof = db.replay();
+        proof.append(new TestHeader(db.replacement, 3));
+        Block conflict = new TestHeader(db.start, 4);
+        conflict.setBlockNo(db.height + 1);
+        db.rows.put(db.height + 1, conflict);
+        db.assertRejected(proof);
+        db.rows.remove(db.height + 1);
+        db.rows.put(db.height + 3, db.replacement);
+        db.assertRejected(proof);
+    }
+
     @Test
     public void rejectMislabelledCandidateAndRetryOnlyForTheUnchangedWallet() throws Exception {
         Wallet db = new Wallet();
@@ -388,6 +516,38 @@ public class MainnetHeadersTest {
         assertArrayEquals(seed.getBlockHash(), cache.retryLocators(0xffffffffL).get(0));
     }
 
+    @Test public void missingPreviousPeriodKeepsOnlyTheScanTargetForTheSameMainChain() {
+        MainnetHeaders proof = verifiedThrough(INTERVAL);
+        Block checkpoint = proof.tip();
+        ForkWallet db = new ForkWallet();
+        db.rows.clear();
+        db.rows.put(db.height, db.start);
+        db.rows.put(checkpoint.getBlockNo(), checkpoint);
+        int target = checkpoint.getBlockNo() + 2;
+        byte[] pending = proof.resumeRecord(checkpoint, target);
+        assertNull(MainnetHeaders.restore(pending, db));
+        assertEquals(target, MainnetHeaders.pendingReplayTarget(pending, db));
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(proof.resumeRecord(checkpoint), db));
+
+        pending[pending.length - 33] ^= 1;
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(pending, db));
+        pending[pending.length - 33] ^= 1;
+        proof.append(new TestHeader(checkpoint, 1));
+        db.rows.put(proof.tip().getBlockNo(), proof.tip());
+        assertEquals(target, MainnetHeaders.pendingReplayTarget(pending, db));
+        db.rows.remove(checkpoint.getBlockNo());
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(pending, db));
+        Block other = new Block(Utils.hexStringToByteArray(RETARGET));
+        other.setBlockNo(checkpoint.getBlockNo());
+        other.setMain(true);
+        db.rows.put(other.getBlockNo(), other);
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(pending, db));
+        db.rows.put(checkpoint.getBlockNo(), checkpoint);
+        proof.append(new TestHeader(proof.tip(), 2));
+        db.rows.put(proof.tip().getBlockNo(), proof.tip());
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(pending, db));
+    }
+
     @Test
     public void resumeOnlyFromVerifiedWalletHeaders() {
         final Block first = new Block(Utils.hexStringToByteArray(FIRST));
@@ -404,8 +564,15 @@ public class MainnetHeadersTest {
         original.append(seed);
         original.append(first);
         byte[] record = original.resumeRecord(first);
+        assertArrayEquals(Utils.hexStringToByteArray(LEGACY_RECORD), record);
+        assertArrayEquals(record, original.resumeRecord(first, first.getBlockNo()));
+        byte[] pending = original.resumeRecord(first, first.getBlockNo() + 1);
+        assertEquals(first.getBlockNo() + 1, MainnetHeaders.restore(pending, db).filteredReplayTarget());
+        pending[pending.length - 33] ^= 1;
+        assertNull(MainnetHeaders.restore(pending, db));
         assertNull(MainnetHeaders.restore(null, db));
         MainnetHeaders restored = MainnetHeaders.restore(record, db);
+        assertEquals(0, restored.filteredReplayTarget());
         assertEquals(0, restored.compareWork(original));
         assertArrayEquals(seed.getBlockHash(), restored.locators().get(0));
         MainnetHeaders replay = restored.prefix(seed.getBlockHash(), restored.locators());
@@ -451,6 +618,30 @@ public class MainnetHeadersTest {
         // A shorter local suffix can also have more accumulated work.
         localTip.setBlockBits(0x17008000L);
         assertEquals(-1, headers.syncStartHeight(localTip, history));
+    }
+
+    @Test
+    public void rollbackToTheCheckpointParentStoresOnlyAPendingScan() {
+        ForkWallet db = new ForkWallet();
+        Block parent = db.start;
+        db.rows.clear();
+        parent.setBlockNo(db.height - 1);
+        db.rows.put(parent.getBlockNo(), parent);
+        Block checkpoint = new TestHeader(parent, 7);
+        checkpoint.setBlockNo(db.height);
+        MainnetHeaders proof = new MainnetHeaders(checkpoint);
+        proof.append(checkpoint);
+        proof.append(new TestHeader(checkpoint, 8));
+        int target = proof.tip().getBlockNo();
+        assertNull(proof.resumeRecord(parent));
+        byte[] record = proof.resumeRecord(parent, target);
+        assertNotNull(record);
+        assertEquals(104, record.length);
+        assertEquals(target, MainnetHeaders.pendingReplayTarget(record, db));
+        assertNull(MainnetHeaders.restore(record, db));
+        parent.setBlockHash(new byte[32]);
+        assertNull(proof.resumeRecord(parent, target));
+        assertEquals(0, MainnetHeaders.pendingReplayTarget(record, db));
     }
 
     @Test

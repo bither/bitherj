@@ -44,6 +44,9 @@ public abstract class ISetting {
 
     public void setMainnetResumeRecord(String record) { }
 
+    // A rollback during initial sync requires a durable record before changing the wallet.
+    public boolean commitMainnetResumeRecord(String record) { return false; }
+
     public abstract QRCodeUtil.QRQuality getQRQuality();
 
     public abstract BitherjSettings.TransactionFeeMode getTransactionFeeMode();

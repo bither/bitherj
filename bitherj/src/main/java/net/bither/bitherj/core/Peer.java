@@ -92,9 +92,10 @@ public class Peer extends PeerSocketHandler {
     }
 
     enum DisconnectReason {
-        Normal, NoneProtocol, Timeout
+        Normal, NoneProtocol, Timeout, LocalStorage
     }
 
+    private volatile DisconnectReason closeReason = DisconnectReason.Normal;
     public volatile State state;
 
     private MainnetHeaders verifiedHeaders;
@@ -181,6 +182,7 @@ public class Peer extends PeerSocketHandler {
             return;
         } else {
             log.info("peer[{}:{}] call connect", this.peerAddress.getHostAddress(), this.peerPort);
+            closeReason = DisconnectReason.Normal;
             sentVerAck = gotVerAck = false;
             feeFilter = -1;
             verifiedHeaders = null;
@@ -210,6 +212,12 @@ public class Peer extends PeerSocketHandler {
                 exceptionCaught(ex);
             }
         }
+    }
+
+    void disconnectForStorageFailure() {
+        if (state == State.Disconnected) return;
+        closeReason = DisconnectReason.LocalStorage;
+        disconnect();
     }
 
     public void disconnect() {
@@ -1331,7 +1339,7 @@ public class Peer extends PeerSocketHandler {
             requestedBlocks.clear();
             setTimeoutEnabled(false);
         }
-        PeerManager.instance().peerDisconnected(this, DisconnectReason.Normal);
+        PeerManager.instance().peerDisconnected(this, closeReason);
     }
 
     @Override
