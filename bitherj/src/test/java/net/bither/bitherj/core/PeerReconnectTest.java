@@ -20,6 +20,8 @@ import net.bither.bitherj.message.GetHeadersMessage;
 import net.bither.bitherj.message.HeadersMessage;
 import net.bither.bitherj.message.Message;
 import net.bither.bitherj.message.NotFoundMessage;
+import net.bither.bitherj.message.VersionAck;
+import net.bither.bitherj.message.VersionMessage;
 import net.bither.bitherj.utils.HDAccountUtils;
 import net.bither.bitherj.utils.Sha256Hash;
 import net.bither.bitherj.utils.Utils;
@@ -284,6 +286,218 @@ public class PeerReconnectTest {
 
     private SocketPeer connectHeaderPeer(int id) throws Exception {
         return connectPeer(id, wallet.start, wallet.first, wallet.tip);
+    }
+
+    // Drive the initial handshake with the manager's clock, without scheduling real socket timeouts.
+    private class CheckingPeer extends SocketPeer {
+        int timeoutMillis;
+        int timeoutChanges;
+
+        CheckingPeer(int height) throws Exception {
+            super(2);
+            result = this;
+            if (manager.isRunning()) manager.requestReconnectNow();
+            else manager.start();
+            tasks.drain();
+            VersionMessage version = new VersionMessage(height);
+            version.localServices = VersionMessage.NODE_NETWORK | VersionMessage.NODE_BLOOM;
+            processMessage(version);
+            receive(new VersionAck());
+            assertTrue(checkingHeaders());
+            assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, timeoutMillis);
+        }
+
+        @Override public void setSocketTimeout(int millis) {
+            timeoutMillis = millis;
+            timeoutChanges++;
+        }
+
+        void receive(Message message) throws Exception {
+            Field instance = PeerManager.class.getDeclaredField("instance");
+            instance.setAccessible(true);
+            Object saved = instance.get(null);
+            try {
+                instance.set(null, manager);
+                processMessage(message);
+                tasks.drain();
+            } finally {
+                instance.set(null, saved);
+            }
+        }
+    }
+
+    @Test public void initialCheckAllowsOneRestartWithoutRenewingForRepeatedHeights() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        CheckingPeer peer = new CheckingPeer(wallet.tip.getBlockNo());
+        peer.receive(new HeadersMessage(wallet.start, wallet.first));
+        int changes = peer.timeoutChanges;
+        peer.receive(new HeadersMessage(wallet.start));
+        peer.receive(new HeadersMessage(wallet.first));
+        assertEquals(Peer.State.Connecting, peer.state);
+        assertEquals(changes, peer.timeoutChanges);
+        peer.receive(new HeadersMessage(wallet.start));
+        assertEquals(Peer.State.Disconnected, peer.state);
+        assertFalse(peer.disconnectedUnderPeerLock);
+        assertNull(peer.verifiedHeaders());
+        assertEquals(-1, manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void legacyWalletEmptyProbeRetryDoesNotUseTheReorgRestartOrExtendTheTimeout() throws Exception {
+        MainnetHeadersTest.ForkWallet db = new MainnetHeadersTest.ForkWallet();
+        db.rows.tailMap(db.height, false).clear();
+        db.rows.put(db.first.getBlockNo(), db.first);
+        initDownload(db, false);
+        AbstractApp.bitherjSetting.setMainnetResumeRecord(MainnetHeadersTest.LEGACY_RECORD);
+        CheckingPeer peer = new CheckingPeer(wallet.tip.getBlockNo());
+        Message firstRequest = peer.reply;
+        int changes = peer.timeoutChanges;
+        peer.receive(new HeadersMessage());
+        assertTrue(peer.reply instanceof GetHeadersMessage);
+        assertNotSame(firstRequest, peer.reply);
+        assertEquals(changes, peer.timeoutChanges);
+        peer.receive(new HeadersMessage(wallet.start, new MainnetHeadersTest.TestHeader(wallet.start, 42)));
+        peer.receive(new HeadersMessage(wallet.start, wallet.first, wallet.tip));
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(wallet.tip.getBlockNo(), peer.getVersionLastBlockHeight());
+        assertEquals(0, db.writes);
+    }
+
+    private Block[] headerBatch(Block previous, int size) {
+        Block[] batch = new Block[size];
+        for (int i = 0; i < batch.length; i++) {
+            batch[i] = previous == null ? wallet.start : new MainnetHeadersTest.TestHeader(previous, i);
+            // TestHeader needs the previous height to generate timestamps across difficulty periods.
+            if (previous != null) batch[i].setBlockNo(previous.getBlockNo() + 1);
+            previous = batch[i];
+        }
+        return batch;
+    }
+
+    @Test public void fullInitialBatchStillAcceptsAnEmptyEndOfChain() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        CheckingPeer peer = new CheckingPeer(wallet.height + batch.length - 1);
+        now += TimeUnit.SECONDS.toNanos(20);
+        peer.receive(new HeadersMessage(batch));
+        assertEquals(Peer.State.Connecting, peer.state);
+        assertTrue(peer.reply instanceof GetHeadersMessage);
+        now += TimeUnit.SECONDS.toNanos(20);
+        peer.receive(new HeadersMessage());
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(wallet.height + batch.length - 1, peer.getVersionLastBlockHeight());
+    }
+
+    @Test public void oldWalletWithoutResumeRecordCanVerifyFullBatchesBeyondFiveMinutes() throws Exception {
+        checkInitialBatches(HeadersMessage.MAX_HEADERS);
+    }
+
+    @Test public void oldWalletCanVerifyShortBatchesBeyondFiveMinutes() throws Exception {
+        checkInitialBatches(HeadersMessage.MAX_HEADERS / 2);
+    }
+
+    private void checkInitialBatches(int batchSize) throws Exception {
+        initDownload(new HeaderWallet(), true);
+        int target = wallet.height + 11 * batchSize;
+        CheckingPeer peer = new CheckingPeer(target);
+        Block tip = null;
+        for (int i = 0; i < 11; i++) {
+            Block[] batch = headerBatch(tip, batchSize);
+            now += TimeUnit.SECONDS.toNanos(29);
+            peer.receive(new HeadersMessage(batch));
+            assertEquals(Peer.State.Connecting, peer.state);
+            assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+            tip = batch[batch.length - 1];
+        }
+        now += TimeUnit.SECONDS.toNanos(11);
+        peer.receive(new HeadersMessage(new MainnetHeadersTest.TestHeader(tip, 1)));
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(target, manager.getVerifiedSyncHeight());
+        assertEquals(0, wallet.writes);
+    }
+
+    @Test public void shortBatchesRenewTheDeadlineOnlyAfterEnoughNewHeights() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        CheckingPeer peer = new CheckingPeer(wallet.height + batch.length);
+        for (int i = 0; i < 9; i++) {
+            now += TimeUnit.SECONDS.toNanos(29);
+            peer.receive(new HeadersMessage(batch[i]));
+        }
+        now += TimeUnit.SECONDS.toNanos(29);
+        peer.receive(new HeadersMessage(Arrays.copyOfRange(batch, 9, batch.length - 1)));
+        assertEquals(10000, peer.timeoutMillis);
+        now += TimeUnit.SECONDS.toNanos(9);
+        Block tip = batch[batch.length - 1];
+        peer.receive(new HeadersMessage(tip));
+        assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+        now += TimeUnit.SECONDS.toNanos(29);
+        peer.receive(new HeadersMessage(new MainnetHeadersTest.TestHeader(tip, 1)));
+        assertEquals(Peer.State.Connected, peer.state);
+        assertEquals(wallet.height + batch.length, manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void fullBatchOverlappingReplayedHeightsCannotRestartTheDeadline() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        CheckingPeer peer = new CheckingPeer(wallet.height + batch.length - 1);
+        for (int i = 0; i < 10; i++) {
+            now += TimeUnit.SECONDS.toNanos(29);
+            peer.receive(new HeadersMessage(batch[i]));
+        }
+        now += TimeUnit.SECONDS.toNanos(5);
+        peer.receive(new HeadersMessage(batch)); // The fallback locator replayed the first ten heights.
+        assertEquals(Peer.State.Connecting, peer.state);
+        assertEquals(5000, peer.timeoutMillis);
+        now += TimeUnit.SECONDS.toNanos(5);
+        peer.receive(new HeadersMessage());
+        assertEquals(Peer.State.Disconnected, peer.state);
+        assertNull(peer.verifiedHeaders());
+    }
+
+    @Test public void restartCannotExtendTheWaitForProgress() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        CheckingPeer peer = new CheckingPeer(wallet.tip.getBlockNo());
+        peer.receive(new HeadersMessage(wallet.start));
+        now += TimeUnit.SECONDS.toNanos(20);
+        peer.receive(new HeadersMessage(wallet.start));
+        now += TimeUnit.SECONDS.toNanos(10);
+        peer.receive(new HeadersMessage(wallet.first, wallet.tip));
+        assertEquals(Peer.State.Disconnected, peer.state);
+        assertNull(peer.verifiedHeaders());
+    }
+
+    @Test public void partialProgressCannotExtendTheOverallConnectionDeadline() throws Exception {
+        checkSlowHandshake(10, Peer.State.Disconnected);
+    }
+
+    @Test public void partialProgressBeforeDeadlineRestoresNormalTimeoutAfterHandshake() throws Exception {
+        checkSlowHandshake(9, Peer.State.Connected);
+    }
+
+    private void checkSlowHandshake(int lastDelaySeconds, Peer.State expected) throws Exception {
+        initDownload(new HeaderWallet(), false);
+        now = TimeUnit.DAYS.toNanos(2);
+        CheckingPeer peer = new CheckingPeer(wallet.height + 10);
+        Block next = wallet.start;
+        for (int i = 0; i < 10; i++) {
+            now += TimeUnit.SECONDS.toNanos(29);
+            peer.receive(new HeadersMessage(next));
+            assertEquals(Peer.State.Connecting, peer.state);
+            assertEquals(i == 9 ? 10000 : BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+            next = new MainnetHeadersTest.TestHeader(next, i);
+        }
+        now += TimeUnit.SECONDS.toNanos(lastDelaySeconds);
+        peer.receive(new HeadersMessage(next));
+        assertEquals(expected, peer.state);
+        if (expected == Peer.State.Connected) {
+            assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+            now += TimeUnit.MINUTES.toNanos(6);
+            recheck(peer, false, next);
+            assertEquals(Peer.State.Connected, peer.state);
+        } else {
+            assertNull(peer.verifiedHeaders());
+            assertFalse(peer.disconnectedUnderPeerLock);
+        }
     }
 
     private Tx trackStaleTransaction(MainnetHeadersTest.ForkWallet db) {
