@@ -87,7 +87,7 @@ public class Peer extends PeerSocketHandler {
     private static final Logger log = LoggerFactory.getLogger(Peer.class);
     private static final int TimeOutDelay = 7000;
     // Bound slow progress independently of the height advertised by the peer.
-    private static final long INITIAL_HEADER_CHECK_MILLIS = TimeUnit.MINUTES.toMillis(5);
+    private static final long HEADER_CHECK_WINDOW_MILLIS = TimeUnit.MINUTES.toMillis(5);
 
     public enum State {
         Disconnected, Connecting, Connected
@@ -107,9 +107,9 @@ public class Peer extends PeerSocketHandler {
     private MainnetHeaders probeBase;
     private List<byte[]> probeLocators;
     private boolean retriedEmptyProbe;
-    private boolean restartedInitialHeaders;
-    private int highestInitialHeader, initialWindowHeight;
-    private long initialHeadersWindowStartNanos, initialHeadersProgressNanos;
+    private boolean restartedHeaderCheck;
+    private int highestCheckedHeight, headerWindowHeight;
+    private long headerWindowStartNanos, headerProgressNanos;
     private int relayChecksSinceProgress;
     private volatile MainnetHeaders pendingHeaders;
     private volatile boolean headersSubmitted;
@@ -909,34 +909,33 @@ public class Peer extends PeerSocketHandler {
     }
 
     // Reject late responses before crediting progress, even if the socket timer has not run yet.
-    private boolean checkInitialHeaderTimeout(Block continuingTip, int batchSize) {
+    private boolean checkHeaderTimeout(Block continuingTip, int batchSize) {
         long now = PeerManager.instance().nanoTime();
-        long remaining = INITIAL_HEADER_CHECK_MILLIS
-                - TimeUnit.NANOSECONDS.toMillis(now - initialHeadersWindowStartNanos);
-        long idle = TimeUnit.NANOSECONDS.toMillis(now - initialHeadersProgressNanos);
+        long remaining = HEADER_CHECK_WINDOW_MILLIS
+                - TimeUnit.NANOSECONDS.toMillis(now - headerWindowStartNanos);
+        long idle = TimeUnit.NANOSECONDS.toMillis(now - headerProgressNanos);
         if (remaining <= 0 || idle >= BitherjSettings.PROTOCOL_TIMEOUT) {
             disconnect();
             return false;
         }
-        if (continuingTip != null && continuingTip.getBlockNo() > highestInitialHeader) {
+        if (continuingTip != null && continuingTip.getBlockNo() > highestCheckedHeight) {
             // Count verified heights across responses, excluding any cached prefix.
             int height = continuingTip.getBlockNo();
-            if (highestInitialHeader < 0) initialWindowHeight = height - batchSize;
-            if ((long) height - initialWindowHeight >= HeadersMessage.MAX_HEADERS) {
-                initialWindowHeight = height;
-                initialHeadersWindowStartNanos = now;
-                remaining = INITIAL_HEADER_CHECK_MILLIS;
+            if (highestCheckedHeight < 0) headerWindowHeight = height - batchSize;
+            if ((long) height - headerWindowHeight >= HeadersMessage.MAX_HEADERS) {
+                headerWindowHeight = height;
+                headerWindowStartNanos = now;
+                remaining = HEADER_CHECK_WINDOW_MILLIS;
             }
-            highestInitialHeader = height;
-            initialHeadersProgressNanos = now;
+            highestCheckedHeight = height;
+            headerProgressNanos = now;
             setSocketTimeout((int) Math.min(remaining, BitherjSettings.PROTOCOL_TIMEOUT));
         }
         return true;
     }
 
-    private void requestMainnetHeadersAfter(Block tip, boolean refresh, int batchSize) {
-        if (refresh) setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
-        else if (!checkInitialHeaderTimeout(tip, batchSize)) return;
+    private void requestMainnetHeadersAfter(Block tip, int batchSize) {
+        if (!checkHeaderTimeout(tip, batchSize)) return;
         List<byte[]> locators = Arrays.asList(tip.getBlockHash(), pendingHeaders.anchorParent());
         sendMessage(new GetHeadersMessage(locators, Sha256Hash.ZERO_HASH.getBytes()));
     }
@@ -959,11 +958,10 @@ public class Peer extends PeerSocketHandler {
         }
         probeLocators = probeBase.locators();
         retriedEmptyProbe = false;
-        if (state == State.Connecting) {
-            restartedInitialHeaders = false;
-            highestInitialHeader = -1;
-            initialHeadersWindowStartNanos = initialHeadersProgressNanos = PeerManager.instance().nanoTime();
-        }
+        // Each handshake or refresh has its own progress window, including any retries.
+        restartedHeaderCheck = false;
+        highestCheckedHeight = -1;
+        headerWindowStartNanos = headerProgressNanos = PeerManager.instance().nanoTime();
         pendingHeaders = probeBase.restart();
         if (fromRelay) relayChecksSinceProgress++;
         setTimeoutEnabled(true);
@@ -978,11 +976,10 @@ public class Peer extends PeerSocketHandler {
     private void acceptMainnetHeaders(List<Block> headers) {
         MainnetHeaders candidate = pendingHeaders;
         boolean refresh = state == State.Connected;
-        if (!refresh && !checkInitialHeaderTimeout(null, 0)) return;
+        if (!checkHeaderTimeout(null, 0)) return;
         if (headers.isEmpty() && probeBase != null && probeLocators.size() > 1 && !retriedEmptyProbe) {
             retriedEmptyProbe = true;
             probeLocators = probeBase.retryLocators(refresh ? versionLastBlockHeight : versionMessage.bestHeight);
-            if (refresh) setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
             sendMessage(new GetHeadersMessage(probeLocators, Sha256Hash.ZERO_HASH.getBytes()));
             return;
         }
@@ -996,15 +993,13 @@ public class Peer extends PeerSocketHandler {
         if (candidate.tip() != null && !headers.isEmpty()
                 && Arrays.equals(headers.get(0).getBlockPrev(), candidate.anchorParent())) {
             // The peer used our fallback locator after a reorg between header batches.
-            if (!refresh) {
-                if (restartedInitialHeaders) {
-                    disconnect();
-                    return;
-                }
-                restartedInitialHeaders = true;
-                // Replaying old heights must not renew either timeout.
-                initialWindowHeight = highestInitialHeader;
+            if (restartedHeaderCheck) {
+                disconnect();
+                return;
             }
+            restartedHeaderCheck = true;
+            // Replaying old heights must not renew either timeout.
+            headerWindowHeight = highestCheckedHeight;
             candidate = candidate.restart();
             pendingHeaders = candidate;
         }
@@ -1038,13 +1033,13 @@ public class Peer extends PeerSocketHandler {
             rejectedReplay = !refresh && candidate.missingRestoreTip(versionMessage.bestHeight);
             disconnect();
         } else if (batchSize == HeadersMessage.MAX_HEADERS || (!refresh && tip.getBlockNo() < versionMessage.bestHeight)) {
-            requestMainnetHeadersAfter(tip, refresh, batchSize);
+            requestMainnetHeadersAfter(tip, batchSize);
         } else {
-            if (!refresh && !checkInitialHeaderTimeout(null, 0)) return;
+            if (!checkHeaderTimeout(null, 0)) return;
             headersSubmitted = true;
             setTimeoutEnabled(false);
             // Later block requests reuse this socket's configured timeout.
-            if (!refresh) setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
+            setSocketTimeout(BitherjSettings.PROTOCOL_TIMEOUT);
             if (refresh) {
                 PeerManager.instance().peerHeadersVerified(this, candidate);
             } else if (candidate.needsReplay() || initialCheck != null) {

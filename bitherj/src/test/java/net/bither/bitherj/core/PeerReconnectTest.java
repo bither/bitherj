@@ -855,6 +855,86 @@ public class PeerReconnectTest {
         }
     }
 
+    private CheckingPeer startHeaderRefresh() throws Exception {
+        initDownload(new HeaderWallet(), false);
+        CheckingPeer peer = new CheckingPeer(wallet.tip.getBlockNo());
+        peer.receive(new HeadersMessage(wallet.start, wallet.first, wallet.tip));
+        assertEquals(wallet.tip.getBlockNo(), manager.getVerifiedSyncHeight());
+        // A refresh must have its own deadline, independent of the earlier handshake.
+        now += TimeUnit.MINUTES.toNanos(6);
+        peer.receive(new HeadersMessage(new MainnetHeadersTest.TestHeader(wallet.start, 42)));
+        assertTrue(peer.checkingHeaders());
+        assertEquals(-1, manager.getVerifiedSyncHeight());
+        return peer;
+    }
+
+    @Test public void stalledRefreshTimesOutAndHandsOffToVerifiedStandby() throws Exception {
+        CheckingPeer peer = startHeaderRefresh();
+        SocketPeer standby = connectHeaderPeer(1);
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        peer.receive(new HeadersMessage(batch));
+        int changes = peer.timeoutChanges;
+        now += TimeUnit.SECONDS.toNanos(20);
+        peer.receive(new HeadersMessage(batch));
+        assertEquals(changes, peer.timeoutChanges);
+        assertTrue(peer.checkingHeaders());
+        now += TimeUnit.SECONDS.toNanos(10);
+        peer.receive(new HeadersMessage());
+        assertEquals(Peer.State.Disconnected, peer.state);
+        assertFalse(peer.disconnectedUnderPeerLock);
+        assertEquals(wallet.tip.getBlockNo(), peer.getVersionLastBlockHeight());
+        manager.peerDisconnected(peer, Peer.DisconnectReason.Normal);
+        tasks.drain();
+        assertSame(standby, manager.getDownloadingPeer());
+        assertEquals(wallet.tip.getBlockNo(), manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void refreshAllowsOnlyOneRestartEvenBeforeTheTimeout() throws Exception {
+        CheckingPeer peer = startHeaderRefresh();
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        peer.receive(new HeadersMessage(batch));
+        peer.receive(new HeadersMessage(batch));
+        assertEquals(Peer.State.Connected, peer.state);
+        peer.receive(new HeadersMessage(batch));
+        assertEquals(Peer.State.Disconnected, peer.state);
+        assertFalse(peer.disconnectedUnderPeerLock);
+        assertEquals(-1, manager.getVerifiedSyncHeight());
+    }
+
+    @Test public void refreshCanRetryAnEmptyProbeAndResumeAfterOneReorg() throws Exception {
+        CheckingPeer peer = startHeaderRefresh();
+        Message request = peer.reply;
+        int changes = peer.timeoutChanges;
+        peer.receive(new HeadersMessage());
+        assertNotSame(request, peer.reply);
+        assertEquals(changes, peer.timeoutChanges);
+        Block[] batch = headerBatch(null, HeadersMessage.MAX_HEADERS);
+        peer.receive(new HeadersMessage(batch));
+        batch[batch.length - 1] = new MainnetHeadersTest.TestHeader(batch[batch.length - 2], 42);
+        peer.receive(new HeadersMessage(batch));
+        peer.receive(new HeadersMessage());
+        assertFalse(peer.checkingHeaders());
+        assertEquals(batch[batch.length - 1].getBlockNo(), manager.getVerifiedSyncHeight());
+        assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+    }
+
+    @Test public void progressingRefreshCanContinueBeyondFiveMinutes() throws Exception {
+        CheckingPeer peer = startHeaderRefresh();
+        Block tip = null;
+        for (int i = 0; i < 11; i++) {
+            Block[] batch = headerBatch(tip, HeadersMessage.MAX_HEADERS);
+            now += TimeUnit.SECONDS.toNanos(29);
+            peer.receive(new HeadersMessage(batch));
+            assertEquals(Peer.State.Connected, peer.state);
+            assertEquals(-1, manager.getVerifiedSyncHeight());
+            tip = batch[batch.length - 1];
+        }
+        peer.receive(new HeadersMessage());
+        assertEquals(tip.getBlockNo(), manager.getVerifiedSyncHeight());
+        assertEquals(BitherjSettings.PROTOCOL_TIMEOUT, peer.timeoutMillis);
+        assertEquals(0, wallet.writes);
+    }
+
     @Test public void repeatedRelayChecksSwitchToStandbyWithoutExcludingTheAddress() throws Exception {
         SocketPeer active = startHeaderDownload();
         relayHeaders(active, wallet.first, wallet.tip);
