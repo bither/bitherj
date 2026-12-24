@@ -93,6 +93,7 @@ public class PeerManager {
 
     private final Object bloomFilterLock = new Object();
     private BloomFilter bloomFilter;
+    private Set<Sha256Hash> cachedPendingSendHashes;
     private int bloomFilterElementCount;
     private double filterFpRate;
 
@@ -351,9 +352,9 @@ public class PeerManager {
         publishedTx = new ConcurrentHashMap<>();
         tweak = new Random().nextLong();
         for (Tx tx : published) {
-            if (tx.getBlockNo() == Tx.TX_UNCONFIRMED && tx.hasRequiredWitnesses()) {
-                publishedTx.put(new Sha256Hash(tx.getTxHash()), tx);
-            }
+            if (tx.getBlockNo() != Tx.TX_UNCONFIRMED || !tx.hasRequiredWitnesses()) continue;
+            byte[] id = tx.getTxHash();
+            if (id != null && id.length == 32) publishedTx.put(new Sha256Hash(id), tx);
         }
 
     }
@@ -1624,11 +1625,21 @@ public class PeerManager {
                 cancelPublishTimeout(hash);
                 List<Peer> participants = new ArrayList<Peer>();
                 for (Peer peer : getConnectedPeers()) {
-                    if (peer.state != Peer.State.Connected) continue;
-                    peer.sendInvMessageWithTxHash(hash);
-                    participants.add(peer);
+                    if (peer.announceTransaction(hash)) participants.add(peer);
                 }
-                if (!participants.isEmpty()) schedulePublishTimeout(hash, participants);
+                if (participants.isEmpty()) return;
+                schedulePublishTimeout(hash, participants);
+                if (isOnlyBroadcasting()) return;
+                // Append only to peers that were just sent this txid. A full filterload
+                // would replace outpoints the peer has learned since the previous load.
+                for (Peer peer : participants) {
+                    if (!isCurrentPeer(peer)) continue;
+                    try {
+                        peer.watchPayment(hash);
+                    } catch (NotYetConnectedException e) {
+                        log.debug("Peer disconnected while updating payment filter", e);
+                    }
+                }
             }
         });
     }
@@ -1657,11 +1668,15 @@ public class PeerManager {
     public void requestBloomFilterRecalculate() {
         synchronized (bloomFilterLock) {
             bloomFilter = null;
+            cachedPendingSendHashes = null;
         }
     }
 
     private BloomFilter getBloomFilter() {
-        if (bloomFilter == null) {
+        // Deletion and rollback can change the wallet without a publish callback.
+        // Watch stripped SegWit sends too, without making them available for relay.
+        Set<Sha256Hash> pendingSendHashes = AbstractDb.txProvider.getPendingSendHashes();
+        if (bloomFilter == null || !pendingSendHashes.equals(cachedPendingSendHashes)) {
 
             filterUpdateHeight = getLastBlockHeight();
             filterFpRate = BloomFilter.DEFAULT_BLOOM_FILTER_FP_RATE;
@@ -1695,7 +1710,7 @@ public class PeerManager {
                 desktopHDMElementCount = desktopHDMKeychain.elementCountForBloomFilter();
 
             }
-            bloomFilterElementCount = addresses.size() * 2 + outs.size() + (AddressManager
+            bloomFilterElementCount = addresses.size() * 2 + outs.size() + pendingSendHashes.size() + (AddressManager
                     .getInstance().hasHDAccountHot() ? AddressManager.getInstance().getHDAccountHot()
                     .elementCountForBloomFilter() : 0) + (AddressManager.getInstance()
                     .hasHDAccountMonitored() ? AddressManager.getInstance().getHDAccountMonitored
@@ -1703,6 +1718,7 @@ public class PeerManager {
 
             BloomFilter filter = new BloomFilter(bloomFilterElementCount, filterFpRate, tweak,
                     BloomFilter.BloomUpdate.UPDATE_ALL);
+            for (Sha256Hash hash : pendingSendHashes) filter.insert(hash.getBytes());
 
             for (Address address : addresses) { // add addresses to watch for any tx receiveing
                 // money to the wallet
@@ -1737,6 +1753,7 @@ public class PeerManager {
                 DesktopHDMKeychain desktopHDMKeychain = AddressManager.getInstance().getDesktopHDMKeychains().get(0);
                 desktopHDMKeychain.addElementsForBloomFilter(filter);
             }
+            cachedPendingSendHashes = pendingSendHashes;
             bloomFilter = filter;
         }
         return bloomFilter;

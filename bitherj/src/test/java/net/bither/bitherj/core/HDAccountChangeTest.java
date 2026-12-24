@@ -10,6 +10,8 @@ import net.bither.bitherj.db.IHDAccountAddressProvider;
 import net.bither.bitherj.db.IHDAccountProvider;
 import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.exception.TxBuilderException;
+import net.bither.bitherj.script.Script;
+import net.bither.bitherj.utils.HDAccountUtils;
 
 import org.junit.After;
 import org.junit.Before;
@@ -68,6 +70,13 @@ public class HDAccountChangeTest {
                 case "getSegwitExternalPub": return external == null ? null : external.clone();
                 case "getSegwitInternalPub": return internal == null ? null : internal.clone();
                 case "getUnspendOutByHDAccount": return singletonList(funding);
+                case "getPubs":
+                    HDAccountAddress address = rows.get(args[1]).get(0);
+                    return address == null ? emptyList() : singletonList(address.getPub());
+                case "getUnspendOutCountByHDAccountWithPath":
+                case "getUnconfirmedSpentOutCountByHDAccountWithPath": return 0;
+                case "getUnspendOutByHDAccountWithPath":
+                case "getUnconfirmedSpentOutByHDAccountWithPath": return emptyList();
                 case "getPublishedTxs": return emptyList();
                 case "unSyncedAddressCount": return 0;
                 case "allGeneratedAddressCount":
@@ -124,6 +133,23 @@ public class HDAccountChangeTest {
                 return HDKeyDerivation.createMasterPrivateKey(new byte[32]);
             }
         };
+    }
+
+    @Test public void filterMatchesBothReceivingAndSpendingFromAnExternalBip49Address() throws Exception {
+        HDAccount account = account();
+        int initial = account.elementCountForBloomFilter();
+        DeterministicKey key = root.deriveSoftened(0).deriveSoftened(0);
+        rows.get(EXTERNAL_BIP49_PATH).put(0,
+                new HDAccountAddress(key.getPubKey(), EXTERNAL_BIP49_PATH, 0, true, 1));
+        assertEquals(initial + 3, account.elementCountForBloomFilter());
+        BloomFilter filter = new BloomFilter(initial + 3, 0.00001, 42);
+        account.addElementsForBloomFilter(filter);
+        BloomFilter wire = new BloomFilter(filter.bitcoinSerialize());
+        Out receipt = new Tx().addOutput(10000, key.toSegwitAddress());
+        Script spend = new Script(HDAccountUtils.getRedeemScript(key.getPubKey()));
+        assertTrue(wire.contains(key.getPubKey()));
+        assertTrue(wire.contains(receipt.getScriptPubKey().getChunks().get(1).data));
+        assertTrue(wire.contains(spend.getChunks().get(0).data));
     }
 
     @Test public void activationAndTopUpRepairOnlyMissingIndexes() throws Exception {

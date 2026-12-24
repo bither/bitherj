@@ -14,10 +14,13 @@ import net.bither.bitherj.db.ITxProvider;
 import net.bither.bitherj.db.imp.AbstractBlockProvider;
 import net.bither.bitherj.db.imp.AbstractPeerProvider;
 import net.bither.bitherj.db.imp.base.IDb;
+import net.bither.bitherj.message.BitcoinSerializer;
+import net.bither.bitherj.message.FilterAddMessage;
 import net.bither.bitherj.message.GetBlocksMessage;
 import net.bither.bitherj.message.GetDataMessage;
 import net.bither.bitherj.message.GetHeadersMessage;
 import net.bither.bitherj.message.HeadersMessage;
+import net.bither.bitherj.message.MemoryPoolMessage;
 import net.bither.bitherj.message.Message;
 import net.bither.bitherj.message.NotFoundMessage;
 import net.bither.bitherj.message.VersionAck;
@@ -29,6 +32,7 @@ import org.junit.After;
 import org.junit.Before;
 import org.junit.Test;
 
+import java.io.ByteArrayOutputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Proxy;
 import java.net.InetAddress;
@@ -36,6 +40,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.Timer;
@@ -55,6 +60,9 @@ public class PeerReconnectTest {
     private final NotificationService savedNotifications = AbstractApp.notificationService;
     private final IBlockProvider savedBlocks = AbstractDb.blockProvider;
     private final ITxProvider savedTxs = AbstractDb.txProvider;
+    private final IAddressProvider savedAddresses = AbstractDb.addressProvider;
+    private final IHDAccountProvider savedAccounts = AbstractDb.hdAccountProvider;
+    private final boolean savedAddressReady = AbstractApp.addressIsReady;
     private final TestImplAbstractApp app = new TestImplAbstractApp();
     private final Tasks tasks = new Tasks();
     private final RetryClock clock = new RetryClock();
@@ -118,7 +126,11 @@ public class PeerReconnectTest {
         @Override public void connectSucceed() { connections++; }
         @Override public void connectFail() { failures++; }
         @Override public void connectError() { failures++; }
-        @Override public void sendInvMessageWithTxHash(Sha256Hash hash) { announcements++; }
+        @Override boolean announceTransaction(Sha256Hash hash) {
+            if (state != State.Connected) return false;
+            announcements++;
+            return true;
+        }
         @Override public void sendMessage(Message message) { reply = message; }
         @Override int compareChainWork(Peer other) {
             return verifiedHeaders() == null || other.verifiedHeaders() == null ? 0 : super.compareChainWork(other);
@@ -173,6 +185,9 @@ public class PeerReconnectTest {
         AbstractApp.notificationService = savedNotifications;
         AbstractDb.blockProvider = savedBlocks;
         AbstractDb.txProvider = savedTxs;
+        AbstractDb.addressProvider = savedAddresses;
+        AbstractDb.hdAccountProvider = savedAccounts;
+        AbstractApp.addressIsReady = savedAddressReady;
     }
 
     private static class SingleBlockWallet extends AbstractBlockProvider {
@@ -244,7 +259,11 @@ public class PeerReconnectTest {
     }
 
     private void newDownloadManager() {
-        manager = new PeerManager(tasks, clock, Collections.<Tx>emptyList()) {
+        newDownloadManager(Collections.<Tx>emptyList());
+    }
+
+    private void newDownloadManager(List<Tx> pending) {
+        manager = new PeerManager(tasks, clock, pending) {
             @Override long nanoTime() { return now; }
             @Override Timer newSyncTimer() {
                 syncClock = new RetryClock();
@@ -1238,21 +1257,261 @@ public class PeerReconnectTest {
         assertTrue(active.getSynchronising());
     }
 
-    @Test public void bloomFilterKeepsDownloadPeerDuringDisconnect() throws Exception {
-        ITxProvider transactions = AbstractDb.txProvider;
-        IAddressProvider addresses = AbstractDb.addressProvider;
-        IHDAccountProvider accounts = AbstractDb.hdAccountProvider;
-        boolean ready = AbstractApp.addressIsReady;
-        Object emptyWallet = Proxy.newProxyInstance(getClass().getClassLoader(),
+    @Test public void pendingSendAtChainTipDoesNotStartAnotherDownloadOnRestart() throws Exception {
+        HeaderWallet db = new HeaderWallet() {
+            @Override public List<Block> getBlocksFrom(int h) {
+                // Restoring the cached header proof also reads the period's first block.
+                return h < height ? Arrays.asList(tip, first, start) : super.getBlocksFrom(h);
+            }
+        };
+        db.last = db.tip;
+        initDownload(db, true);
+        Tx stripped = payment(HDAccountUtils.getRedeemScript(new byte[33]));
+        for (int i = 1; i <= 2; i++) {
+            newDownloadManager(Collections.singletonList(stripped));
+            SocketPeer peer = connectHeaderPeer(i);
+            assertTrue(peer.reply instanceof MemoryPoolMessage);
+            assertEquals(0, peer.announcements);
+            assertFalse(manager.isWaitingForBlocks());
+            assertEquals(0, clock.scheduled);
+            assertEquals(0, db.writes);
+            manager.stop();
+            tasks.drain();
+        }
+    }
+
+    @Test public void incrementalWatchRequiresALoadedFilterAndAnActiveConnection() throws Exception {
+        SocketPeer peer = connect(1);
+        manager.setOnlyBroadcasting(false);
+        manager.publishTransaction(payment(new byte[]{0x51}));
+        tasks.drain();
+        assertEquals(1, peer.announcements);
+        assertNull(peer.reply);
+
+        BloomFilter loaded = new BloomFilter(100, 0.001, 42);
+        peer.sendFilterLoadMessage(loaded);
+        manager.setOnlyBroadcasting(true);
+        manager.publishTransaction(payment(new byte[]{0x52}));
+        tasks.drain();
+        assertEquals(2, peer.announcements);
+        assertSame(loaded, peer.reply);
+        peer.disconnect();
+        peer.watchPayment(Sha256Hash.ZERO_HASH);
+        assertSame(loaded, peer.reply);
+    }
+
+    @Test public void publishDoesNotWaitForAConcurrentFilterRebuild() throws Exception {
+        SocketPeer peer = connect(1);
+        manager.setOnlyBroadcasting(false);
+        peer.sendFilterLoadMessage(new BloomFilter(100, 0.001, 42));
+        Tx tx = payment(new byte[]{0x51});
+        Field lock = PeerManager.class.getDeclaredField("bloomFilterLock");
+        lock.setAccessible(true);
+        ExecutorService worker = Executors.newSingleThreadExecutor();
+        try {
+            synchronized (lock.get(manager)) {
+                worker.submit(() -> {
+                    manager.publishTransaction(tx);
+                    tasks.drain();
+                    return null;
+                }).get(3, TimeUnit.SECONDS);
+            }
+            assertEquals(1, peer.announcements);
+            assertTrue(peer.reply instanceof FilterAddMessage);
+            assertEquals(1, clock.scheduled);
+        } finally {
+            worker.shutdownNow();
+        }
+    }
+
+    @Test public void periodicFilterLoadKeepsPaymentsAddedBeforeGetData() throws Exception {
+        publishDuringFilterLoad(false);
+    }
+
+    @Test public void disconnectDuringFilterLoadDropsQueuedAdditionsAndGetData() throws Exception {
+        publishDuringFilterLoad(true);
+    }
+
+    private void publishDuringFilterLoad(boolean disconnect) throws Exception {
+        useWallet();
+        CountDownLatch loading = new CountDownLatch(1);
+        CountDownLatch resume = new CountDownLatch(1);
+        List<Message> messages = Collections.synchronizedList(new ArrayList<Message>());
+        SocketPeer peer = new SocketPeer() {
+            @Override public void sendMessage(Message message) {
+                if (message instanceof BloomFilter && !messages.isEmpty()) {
+                    loading.countDown();
+                    try {
+                        assertTrue(resume.await(5, TimeUnit.SECONDS));
+                    } catch (InterruptedException e) {
+                        throw new AssertionError(e);
+                    }
+                }
+                messages.add(message);
+            }
+        };
+        result = peer;
+        manager.start();
+        tasks.drain();
+        peer.state = Peer.State.Connected;
+        peer.sendFilterLoadMessage(manager.bloomFilterForPeer(peer));
+        Field count = Peer.class.getDeclaredField("filterBlockCount");
+        count.setAccessible(true);
+        count.setInt(peer, 100);
+        Field instance = PeerManager.class.getDeclaredField("instance");
+        instance.setAccessible(true);
+        Object saved = instance.get(null);
+        ExecutorService network = Executors.newSingleThreadExecutor();
+        try {
+            instance.set(null, manager);
+            Future<?> refresh = network.submit(() -> peer.sendGetDataMessageWithTxHashesAndBlockHashes(
+                    null, Collections.singletonList(Sha256Hash.ZERO_HASH)));
+            assertTrue(loading.await(5, TimeUnit.SECONDS));
+            Tx first = payment(new byte[]{0x51});
+            Tx second = payment(new byte[]{0x52});
+            useWallet(first, second);
+            manager.publishTransaction(first);
+            manager.publishTransaction(second);
+            tasks.drain();
+            if (disconnect) peer.disconnect();
+            resume.countDown();
+            refresh.get(5, TimeUnit.SECONDS);
+            assertEquals(2, peer.announcements);
+            if (disconnect) {
+                for (Message message : messages) assertTrue(message instanceof BloomFilter);
+                return;
+            }
+
+            // Apply the messages in wire order. A later filterload replaces all earlier additions.
+            BloomFilter remote = null;
+            for (Message message : messages) {
+                if (message instanceof BloomFilter) {
+                    remote = new BloomFilter(message.bitcoinSerialize());
+                } else if (message instanceof FilterAddMessage) {
+                    remote.insert(Arrays.copyOfRange(message.bitcoinSerialize(), 1, 33));
+                } else if (message instanceof GetDataMessage) {
+                    assertTrue(remote.contains(first.getTxHash()));
+                    assertTrue(remote.contains(second.getTxHash()));
+                    return;
+                }
+            }
+            fail("Missing getdata");
+        } finally {
+            resume.countDown();
+            network.shutdownNow();
+            instance.set(null, saved);
+        }
+    }
+
+    @Test public void deletingAPaymentRemovesItsWatchOnReconnect() throws Exception {
+        Tx stripped = payment(HDAccountUtils.getRedeemScript(new byte[33]));
+        useWallet(stripped);
+        manager = newManager(Collections.singletonList(stripped));
+        SocketPeer peer = connect(1);
+        BloomFilter cached = manager.bloomFilterForPeer(peer);
+        assertTrue(cached.contains(stripped.getTxHash()));
+        assertSame(cached, manager.bloomFilterForPeer(peer));
+        useWallet();
+        assertFalse(manager.bloomFilterForPeer(peer).contains(stripped.getTxHash()));
+        manager.stop();
+        SocketPeer next = connect(2);
+        assertFalse(manager.bloomFilterForPeer(next).contains(stripped.getTxHash()));
+        assertEquals(0, next.announcements);
+    }
+
+    @Test public void rollbackRestoresPaymentWatchWithoutRebroadcastingIt() throws Exception {
+        Tx stripped = payment(HDAccountUtils.getRedeemScript(new byte[33]));
+        useWallet(stripped);
+        manager = newManager(Collections.singletonList(stripped));
+        SocketPeer peer = connect(1);
+        assertTrue(manager.bloomFilterForPeer(peer).contains(stripped.getTxHash()));
+        useWallet();
+        manager.removeConfirmedTransactions(Collections.singletonList(stripped.getTxHash()));
+        assertFalse(manager.bloomFilterForPeer(peer).contains(stripped.getTxHash()));
+        useWallet(stripped);
+        assertTrue(manager.bloomFilterForPeer(peer).contains(stripped.getTxHash()));
+        assertNull(manager.requestedTransaction(peer, stripped.getTxHash()));
+        assertEquals(0, peer.announcements);
+    }
+
+    private void useWallet(Tx... pendingSends) {
+        Object walletDb = Proxy.newProxyInstance(getClass().getClassLoader(),
                 new Class<?>[]{ITxProvider.class, IAddressProvider.class, IHDAccountProvider.class},
                 (proxy, method, args) -> {
                     switch (method.getName()) {
+                        case "getPendingSendHashes":
+                            Set<Sha256Hash> hashes = new HashSet<>();
+                            for (Tx tx : pendingSends) hashes.add(new Sha256Hash(tx.getTxHash()));
+                            return hashes;
                         case "getOuts": case "getAddresses": case "getHDSeeds": case "getHDAccountSeeds":
                             return Collections.emptyList();
                         case "getAliases": case "getVanitylens": return Collections.emptyMap();
                         default: throw new AssertionError(method);
                     }
                 });
+        AbstractDb.txProvider = (ITxProvider) walletDb;
+        AbstractDb.addressProvider = (IAddressProvider) walletDb;
+        AbstractDb.hdAccountProvider = (IHDAccountProvider) walletDb;
+    }
+
+    @Test public void filtersWatchStrippedAndNewPaymentsWithoutPublishingStrippedCopies() throws Exception {
+        Tx stripped = payment(HDAccountUtils.getRedeemScript(new byte[33]));
+        useWallet(stripped);
+        manager = newManager(Collections.singletonList(stripped));
+        SocketPeer peer = connect(1);
+        manager.setOnlyBroadcasting(false);
+        BloomFilter original = manager.bloomFilterForPeer(peer);
+        assertTrue(original.contains(stripped.getTxHash()));
+        assertEquals(0, peer.announcements);
+        peer.sendFilterLoadMessage(original);
+        Tx fresh = payment(new byte[]{0x51}, HDAccountUtils.getRedeemScript(new byte[33]));
+        fresh.setIsSegwitAddress(true);
+        fresh.setWitnesses(Arrays.asList(new byte[]{0}, new byte[]{1, 1, 42}));
+        fresh.setIsSigned(true);
+        Tx blockCopy = new Tx(fresh.bitcoinSerialize());
+        assertTrue(blockCopy.isSegwitTx());
+        assertFalse(Arrays.equals(stripped.getTxHash(), blockCopy.getTxHash()));
+        byte[] before = original.bitcoinSerialize();
+        AbstractDb.txProvider = (ITxProvider) Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class[]{ITxProvider.class}, (p, m, args) -> { throw new AssertionError(m); });
+        manager.publishTransaction(fresh);
+        tasks.drain();
+        assertArrayEquals(before, original.bitcoinSerialize());
+        assertTrue(peer.reply instanceof FilterAddMessage);
+        ByteArrayOutputStream packet = new ByteArrayOutputStream();
+        new BitcoinSerializer().serialize(peer.reply, packet);
+        byte[] bytes = packet.toByteArray();
+        assertEquals("filteradd", new String(bytes, 4, 9, "US-ASCII"));
+        assertEquals(24 + 1 + 32, bytes.length);
+        assertEquals(32, bytes[24]);
+        byte[] added = Arrays.copyOfRange(bytes, 25, bytes.length);
+        assertArrayEquals(blockCopy.getTxHash(), added);
+        BloomFilter wire = new BloomFilter(before);
+        wire.insert(added);
+        assertTrue(wire.contains(stripped.getTxHash()));
+        assertTrue(wire.contains(fresh.getTxHash()));
+        assertEquals(1, peer.announcements);
+
+        useWallet(stripped, fresh);
+        assertTrue(manager.bloomFilterForPeer(peer).contains(fresh.getTxHash()));
+        manager.stop();
+        SocketPeer next = connect(2);
+        manager.setOnlyBroadcasting(false);
+        BloomFilter rebuilt = manager.bloomFilterForPeer(next);
+        assertTrue(rebuilt.contains(stripped.getTxHash()));
+        assertTrue(rebuilt.contains(fresh.getTxHash()));
+        assertEquals(1, next.announcements);
+        assertNull(manager.requestedTransaction(next, stripped.getTxHash()));
+
+        manager.removeConfirmedTransactions(Arrays.asList(stripped.getTxHash(), fresh.getTxHash()));
+        useWallet();
+        manager.requestBloomFilterRecalculate();
+        BloomFilter confirmed = manager.bloomFilterForPeer(next);
+        assertFalse(confirmed.contains(stripped.getTxHash()));
+        assertFalse(confirmed.contains(fresh.getTxHash()));
+    }
+
+    @Test public void bloomFilterKeepsDownloadPeerDuringDisconnect() throws Exception {
         ExecutorService worker = Executors.newSingleThreadExecutor();
         class DownloadPeer extends SocketPeer {
             int readsUntilDisconnect;
@@ -1277,9 +1536,7 @@ public class PeerReconnectTest {
             }
         }
         try {
-            AbstractDb.txProvider = (ITxProvider) emptyWallet;
-            AbstractDb.addressProvider = (IAddressProvider) emptyWallet;
-            AbstractDb.hdAccountProvider = (IHDAccountProvider) emptyWallet;
+            useWallet();
 
             DownloadPeer peer = new DownloadPeer();
             result = peer;
@@ -1299,10 +1556,6 @@ public class PeerReconnectTest {
             assertNull(manager.getDownloadingPeer());
         } finally {
             worker.shutdownNow();
-            AbstractDb.txProvider = transactions;
-            AbstractDb.addressProvider = addresses;
-            AbstractDb.hdAccountProvider = accounts;
-            AbstractApp.addressIsReady = ready;
         }
     }
 

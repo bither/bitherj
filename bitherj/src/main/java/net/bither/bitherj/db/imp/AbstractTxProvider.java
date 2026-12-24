@@ -35,6 +35,7 @@ import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import javax.annotation.Nullable;
 
@@ -158,6 +159,24 @@ public abstract class AbstractTxProvider extends AbstractProvider implements ITx
             });
         }
         return txItemList;
+    }
+
+    @Override
+    public Set<Sha256Hash> getPendingSendHashes() {
+        // Read one snapshot without loading inputs, outputs or witness data.
+        Set<Sha256Hash> hashes = new HashSet<>();
+        execQueryLoop("select tx_hash from txs where block_no is null and source > 0", null, c -> {
+            String encoded = c.getString(0);
+            if (encoded == null) return null;
+            try {
+                byte[] id = Base58.decode(encoded);
+                if (id.length == 32) hashes.add(new Sha256Hash(id));
+            } catch (AddressFormatException ignored) {
+                // A malformed row cannot be watched by txid.
+            }
+            return null;
+        });
+        return hashes;
     }
 
     @Override

@@ -27,6 +27,7 @@ import net.bither.bitherj.exception.VerificationException;
 import net.bither.bitherj.message.AlertMessage;
 import net.bither.bitherj.message.BlockMessage;
 import net.bither.bitherj.message.FeeFilterMessage;
+import net.bither.bitherj.message.FilterAddMessage;
 import net.bither.bitherj.message.FilteredBlockMessage;
 import net.bither.bitherj.message.GetAddrMessage;
 import net.bither.bitherj.message.GetBlocksMessage;
@@ -60,11 +61,13 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.Iterator;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Random;
+import java.util.Set;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
@@ -143,6 +146,9 @@ public class Peer extends PeerSocketHandler {
     private SettableFuture<BlockMessage> witnessBlock;
     private VersionMessage versionMessage;
     private volatile boolean bloomFilterSent;
+    // Each in-flight block filter needs its own additions, even when both lists are empty.
+    private final Set<List<Sha256Hash>> filterReloads =
+            Collections.newSetFromMap(new IdentityHashMap<List<Sha256Hash>, Boolean>(1));
     private volatile long feeFilter = -1;
     private volatile boolean relayProbe;
     private boolean customPeer;
@@ -1206,13 +1212,51 @@ public class Peer extends PeerSocketHandler {
     }
 
     public void sendFilterLoadMessage(BloomFilter filter) {
-        if (state != State.Connected) {
+        if (state != State.Connected || filter == null) {
             return;
         }
         filterBlockCount = 0;
         log.info("Peer {} send bloom filter", getPeerAddress().getHostAddress());
         bloomFilterSent = true;
         sendMessage(filter);
+    }
+
+    void watchPayment(Sha256Hash txid) {
+        if (state != State.Connected || !bloomFilterSent) return;
+        synchronized (filterReloads) {
+            if (!filterReloads.isEmpty()) {
+                for (List<Sha256Hash> additions : filterReloads) additions.add(txid);
+                return;
+            }
+        }
+        sendMessage(new FilterAddMessage(txid));
+    }
+
+    // Unlike manager-initiated loads, a periodic load can race with an announcement.
+    // Register before reading the wallet and drain before getdata. Never hold the
+    // monitor during a wallet read or socket write.
+    private boolean reloadBlockFilter() {
+        List<Sha256Hash> additions = new ArrayList<>();
+        synchronized (filterReloads) {
+            filterReloads.add(additions);
+        }
+        BloomFilter filter;
+        try {
+            PeerManager manager = PeerManager.instance();
+            manager.requestBloomFilterRecalculate();
+            filter = manager.bloomFilterForPeer(this);
+            if (filter == null || state != State.Connected) return false;
+            sendFilterLoadMessage(filter);
+        } finally {
+            synchronized (filterReloads) {
+                filterReloads.remove(additions);
+            }
+        }
+        for (Sha256Hash txid : additions) {
+            if (state != State.Connected) return false;
+            if (!filter.contains(txid.getBytes())) sendMessage(new FilterAddMessage(txid));
+        }
+        return state == State.Connected;
     }
 
     public void sendMemPoolMessage() {
@@ -1230,8 +1274,12 @@ public class Peer extends PeerSocketHandler {
     }
 
     public void sendInvMessageWithTxHash(Sha256Hash txHash) {
+        announceTransaction(txHash);
+    }
+
+    boolean announceTransaction(Sha256Hash txHash) {
         if (state != State.Connected) {
-            return;
+            return false;
         }
         InventoryMessage m = new InventoryMessage();
         Tx tx = AbstractDb.txProvider.getTxDetailByTxHash(txHash.getBytes());
@@ -1239,13 +1287,14 @@ public class Peer extends PeerSocketHandler {
             tx = AbstractDb.txProvider.getTxDetailByTxHash(txHash.getBytes());
         }
         if (tx == null) {
-            return;
+            return false;
         }
         // BIP 144 uses the witness flag in getdata only. Announce the ordinary txid.
         m.addTransaction(tx, false);
         log.info("Peer {} send inv with tx {}", getPeerAddress().getHostAddress(),
                 Utils.hashToString(txHash.getBytes()));
         sendMessage(m);
+        return true;
     }
 
     public void refetchBlocksFrom(Sha256Hash blockHash) {
@@ -1325,8 +1374,7 @@ public class Peer extends PeerSocketHandler {
         if (filterBlockCount + blochHashCount > BLOOMFILTER_UPDATE_BLOCK_INTERVAL) {
             log.info("{} rebuilding bloom filter after {} blocks",
                     getPeerAddress().getHostAddress(), filterBlockCount);
-            PeerManager.instance().requestBloomFilterRecalculate();
-            sendFilterLoadMessage(PeerManager.instance().bloomFilterForPeer(this));
+            if (!reloadBlockFilter()) return;
         }
 
         filterBlockCount += blochHashCount;

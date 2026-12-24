@@ -1116,7 +1116,7 @@ public class HDAccount extends Address {
 
     public int elementCountForBloomFilter() {
         return allGeneratedExternalAddressCount(AbstractHD.PathType.EXTERNAL_ROOT_PATH) * 2 +
-                allGeneratedExternalAddressCount(AbstractHD.PathType.EXTERNAL_BIP49_PATH) * 2 +
+                allGeneratedExternalAddressCount(AbstractHD.PathType.EXTERNAL_BIP49_PATH) * 3 +
                 AbstractDb.hdAccountAddressProvider.getUnspendOutCountByHDAccountWithPath(getHdSeedId(), AbstractHD.PathType.INTERNAL_ROOT_PATH) +
                 AbstractDb.hdAccountAddressProvider .getUnconfirmedSpentOutCountByHDAccountWithPath(getHdSeedId(), AbstractHD.PathType.INTERNAL_ROOT_PATH) +
                 AbstractDb.hdAccountAddressProvider.getUnspendOutCountByHDAccountWithPath(getHdSeedId(), AbstractHD.PathType.INTERNAL_BIP49_PATH) +
@@ -1134,12 +1134,12 @@ public class HDAccount extends Address {
                 .PathType.EXTERNAL_BIP49_PATH);
         for (byte[] pub : pubs) {
             filter.insert(pub);
-            try {
-                String segwitAddress = Utils.toSegwitAddress(Utils.sha256hash160(pub));
-                filter.insert((Utils.getAddressHash(segwitAddress)));
-            } catch (Exception ex) {
-                ex.printStackTrace();
-            }
+            // BIP49 puts the public key in the witness. BIP37 matches the data pushed
+            // by scriptSig, excluding its one-byte push length.
+            byte[] scriptSig = getRedeemScript(pub);
+            byte[] redeemScript = Arrays.copyOfRange(scriptSig, 1, scriptSig.length);
+            filter.insert(redeemScript);
+            filter.insert(Utils.sha256hash160(redeemScript));
         }
         List<Out> outs = AbstractDb.hdAccountAddressProvider.getUnspendOutByHDAccountWithPath
                 (getHdSeedId(), AbstractHD.PathType.INTERNAL_ROOT_PATH);

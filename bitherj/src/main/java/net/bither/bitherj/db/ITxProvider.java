@@ -19,8 +19,11 @@ package net.bither.bitherj.db;
 import net.bither.bitherj.core.In;
 import net.bither.bitherj.core.Out;
 import net.bither.bitherj.core.Tx;
+import net.bither.bitherj.utils.Sha256Hash;
 
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 public interface ITxProvider {
     List<Tx> getTxAndDetailByAddress(String address);
@@ -28,6 +31,17 @@ public interface ITxProvider {
     List<Tx> getTxAndDetailByAddress(String address, int page);
 
     List<Tx> getPublishedTxs();
+
+    // Keep providers without a dedicated hash query compatible.
+    default Set<Sha256Hash> getPendingSendHashes() {
+        Set<Sha256Hash> hashes = new HashSet<>();
+        for (Tx tx : getPublishedTxs()) {
+            if (tx.getBlockNo() != Tx.TX_UNCONFIRMED || tx.getSource() <= 0) continue;
+            byte[] id = tx.getTxHash();
+            if (id != null && id.length == 32) hashes.add(new Sha256Hash(id));
+        }
+        return hashes;
+    }
 
     Tx getTxDetailByTxHash(byte[] txHash);
 
