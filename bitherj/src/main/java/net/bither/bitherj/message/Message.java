@@ -374,6 +374,9 @@ public abstract class Message {
                 return "";
             }
             cursor += varInt.getOriginalSizeInBytes();
+            if (varInt.value < 0 || varInt.value > bytes.length - cursor) {
+                throw new ProtocolException("Invalid string length");
+            }
             byte[] characters = new byte[(int) varInt.value];
             System.arraycopy(bytes, cursor, characters, 0, characters.length);
             cursor += characters.length;

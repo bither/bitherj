@@ -82,8 +82,11 @@ public class PartialMerkleTree extends Message {
     protected void parse() throws ProtocolException {
         transactionCount = (int) readUint32();
 
-        int nHashes = (int) readVarInt();
-        hashes = new ArrayList<byte[]>(nHashes);
+        long nHashes = readVarInt();
+        if (nHashes < 0 || nHashes > (bytes.length - cursor) / 32) {
+            throw new ProtocolException("Invalid hash count");
+        }
+        hashes = new ArrayList<byte[]>((int) nHashes);
         for (int i = 0; i < nHashes; i++)
             hashes.add(readHash());
 
